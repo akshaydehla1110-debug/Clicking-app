@@ -1,0 +1,6 @@
+{
+  "name": "TabPulse QA",
+  "description": "Proxy-based browser automation and website QA testing dashboard with safe test mode, tab lifecycle management, real proxy connectivity checks, and real-time activity logs.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

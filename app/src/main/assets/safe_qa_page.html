@@ -1,0 +1,187 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>TabPulse QA — Local Safe Sandbox</title>
+  <style>
+    :root {
+      color-scheme: dark;
+      --bg: #0a0f16;
+      --surface: #121b27;
+      --surface-2: #182334;
+      --border: #26354a;
+      --cyan: #22d3ee;
+      --emerald: #10b981;
+      --amber: #f59e0b;
+      --rose: #f43f5e;
+      --text: #f1f5f9;
+      --muted: #94a3b8;
+    }
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+    body {
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+      background: var(--bg);
+      color: var(--text);
+      padding: 16px;
+      line-height: 1.5;
+    }
+    .badge {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      padding: 4px 10px;
+      border-radius: 999px;
+      font-size: 11px;
+      font-weight: 700;
+      letter-spacing: 0.04em;
+      text-transform: uppercase;
+      background: rgba(16, 185, 129, 0.14);
+      color: #6ee7b7;
+      border: 1px solid rgba(16, 185, 129, 0.35);
+    }
+    .hero {
+      background: linear-gradient(135deg, #112233 0%, #0d1622 100%);
+      border: 1px solid var(--border);
+      border-radius: 16px;
+      padding: 18px;
+      margin-bottom: 14px;
+    }
+    h1 { font-size: 20px; margin: 10px 0 6px; }
+    p { font-size: 13px; color: var(--muted); }
+    .grid { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; margin: 14px 0; }
+    .metric {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 12px;
+      padding: 12px;
+    }
+    .metric .label { font-size: 11px; color: var(--muted); text-transform: uppercase; }
+    .metric .val { font-size: 18px; font-weight: 700; color: var(--cyan); font-family: monospace; margin-top: 2px; }
+    .mock-ad {
+      background: var(--surface-2);
+      border: 1.5px dashed var(--amber);
+      border-radius: 14px;
+      padding: 14px;
+      margin: 12px 0;
+    }
+    .mock-ad-header {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      margin-bottom: 8px;
+    }
+    .mock-tag {
+      font-size: 10px;
+      font-weight: 700;
+      padding: 3px 8px;
+      border-radius: 6px;
+      background: rgba(245, 158, 11, 0.16);
+      color: #fde68a;
+      border: 1px solid rgba(245, 158, 11, 0.4);
+    }
+    .btn {
+      display: inline-block;
+      background: rgba(34, 211, 238, 0.16);
+      color: #a5f3fc;
+      border: 1px solid rgba(34, 211, 238, 0.4);
+      border-radius: 10px;
+      padding: 8px 12px;
+      font-size: 12px;
+      font-weight: 600;
+      cursor: pointer;
+      margin-top: 10px;
+      margin-right: 6px;
+    }
+    .btn-block {
+      background: rgba(244, 63, 94, 0.15);
+      color: #fecdd3;
+      border-color: rgba(244, 63, 94, 0.45);
+    }
+    .log-box {
+      margin-top: 14px;
+      background: #070b10;
+      border: 1px solid var(--border);
+      border-radius: 12px;
+      padding: 12px;
+      font-family: monospace;
+      font-size: 11px;
+      color: #93c5fd;
+    }
+    .log-line { margin-bottom: 4px; }
+  </style>
+</head>
+<body>
+  <div class="hero">
+    <span class="badge">● Safe Test Mode Active</span>
+    <h1>Local QA Sandbox Fixture</h1>
+    <p>Isolated test page for verifying tab lifecycle, DOM readiness, layout slots, and click-guard behavior. No external ad networks or tracking pixels are loaded.</p>
+  </div>
+
+  <div class="grid">
+    <div class="metric">
+      <div class="label">Viewport</div>
+      <div class="val" id="viewport">--</div>
+    </div>
+    <div class="metric">
+      <div class="label">DOM State</div>
+      <div class="val" id="domstate">ready</div>
+    </div>
+    <div class="metric">
+      <div class="label">Mock Slots</div>
+      <div class="val">2 Active</div>
+    </div>
+    <div class="metric">
+      <div class="label">Ad Guard</div>
+      <div class="val" style="color: #6ee7b7;">LOCKED</div>
+    </div>
+  </div>
+
+  <div class="mock-ad" data-mock-ad="true" data-slot-id="qa-banner-top">
+    <div class="mock-ad-header">
+      <span class="mock-tag">LOCAL MOCK AD · SLOT #1</span>
+      <span style="font-size: 11px; color: #94a3b8; font-family: monospace;">728×90 responsive</span>
+    </div>
+    <p style="color: #f1f5f9; font-weight: 600;">Sample QA Sponsored Layout Container</p>
+    <p>Verifies container rendering, contrast, and safe click interception without touching real third-party ad traffic.</p>
+    <button class="btn" id="inspect-1" type="button" onclick="logEvent('Inspected local mock slot #1 (no external click).')">Inspect Layout</button>
+    <button class="btn btn-block" id="sim-ext-1" type="button" onclick="logEvent('BLOCKED: Simulated third-party ad click prevented by Safe Ad Guard.')">Test Ad-Click Block</button>
+  </div>
+
+  <div class="mock-ad" data-mock-ad="true" data-slot-id="qa-card-mid">
+    <div class="mock-ad-header">
+      <span class="mock-tag">LOCAL MOCK AD · SLOT #2</span>
+      <span style="font-size: 11px; color: #94a3b8; font-family: monospace;">300×250 card</span>
+    </div>
+    <p style="color: #f1f5f9; font-weight: 600;">Native Card Fixture — Zero External Requests</p>
+    <p>Use this element to test scroll visibility, viewport occlusion, and safe UI state transitions during each QA cycle.</p>
+    <button class="btn" id="inspect-2" type="button" onclick="logEvent('Verified visibility bounds for local mock slot #2.')">Verify Visibility</button>
+  </div>
+
+  <div class="log-box" id="log-box">
+    <div class="log-line">[sandbox] Local HTML fixture loaded cleanly.</div>
+    <div class="log-line">[guard] Third-party ad domains and outbound ad clicks blocked.</div>
+  </div>
+
+  <script>
+    function updateViewport() {
+      var el = document.getElementById('viewport');
+      if (el) el.textContent = window.innerWidth + 'x' + window.innerHeight;
+      var st = document.getElementById('domstate');
+      if (st) st.textContent = document.readyState;
+    }
+    function logEvent(msg) {
+      var box = document.getElementById('log-box');
+      var line = document.createElement('div');
+      line.className = 'log-line';
+      var t = new Date().toTimeString().split(' ')[0];
+      line.textContent = '[' + t + '] ' + msg;
+      box.appendChild(line);
+      console.log('TABPULSE_QA: ' + msg);
+    }
+    window.addEventListener('resize', updateViewport);
+    document.addEventListener('DOMContentLoaded', updateViewport);
+    updateViewport();
+  </script>
+</body>
+</html>

@@ -1,0 +1,30 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <title>TabPulse QA — Local Mock Ad Fixture</title>
+  <style>
+    body { font-family: system-ui, sans-serif; background: #0a0f16; color: #f1f5f9; padding: 32px; max-width: 720px; margin: 0 auto; }
+    .badge { display: inline-block; padding: 4px 10px; border-radius: 999px; font-size: 12px; font-weight: 700; background: #0a2e24; color: #a7f3d0; }
+    .mock-ad { margin-top: 20px; padding: 18px; border: 1.5px dashed #f59e0b; border-radius: 12px; background: #141e2e; }
+    button { margin-top: 12px; padding: 8px 14px; border-radius: 8px; border: 1px solid #22d3ee; background: #0d2e3b; color: #a5f3fc; cursor: pointer; }
+  </style>
+</head>
+<body>
+  <span class="badge">SAFE TEST MODE · LOCAL FIXTURE</span>
+  <h1>TabPulse QA Mock Test Page</h1>
+  <p>Zero real third-party ads or tracking scripts are loaded on this page.</p>
+
+  <div class="mock-ad" data-mock-ad="true" data-slot-id="banner-1">
+    <strong>[MOCK AD SLOT #1] 728x90 Responsive Banner</strong>
+    <p>Used strictly for DOM layout, rendering, and click-guard verification.</p>
+    <button type="button" onclick="console.log('Mock slot #1 inspected safely.')">Inspect Mock Slot</button>
+  </div>
+
+  <div class="mock-ad" data-mock-ad="true" data-slot-id="card-2">
+    <strong>[MOCK AD SLOT #2] 300x250 Native Card</strong>
+    <p>Outbound third-party ad URLs are blocked by Playwright route interception.</p>
+    <button type="button" onclick="console.log('Mock slot #2 visibility verified.')">Verify Visibility</button>
+  </div>
+</body>
+</html>
