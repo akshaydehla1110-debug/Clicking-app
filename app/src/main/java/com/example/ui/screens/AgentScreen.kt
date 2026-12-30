@@ -2,6 +2,7 @@ package com.example.ui.screens
 
 import android.annotation.SuppressLint
 import android.graphics.Bitmap
+import android.webkit.CookieManager
 import android.webkit.WebChromeClient
 import android.webkit.WebResourceError
 import android.webkit.WebResourceRequest
@@ -78,17 +79,27 @@ import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
+import androidx.compose.material.icons.rounded.VpnLock
 import com.example.data.SecurityGuards
+import com.example.data.WebViewClickExecutor
+import com.example.model.AdTestViewport
 import com.example.model.QaUiState
+import com.example.model.RecordedActionEvent
+import com.example.ui.components.AdTestingSuitePanel
+import com.example.ui.components.AutoAdTestStrip
 import com.example.ui.components.AutonomousAgentCard
 import com.example.ui.components.CentralAiBrainSection
 import com.example.ui.components.GlassCard
+import com.example.ui.components.GlassPillBadge
 import com.example.ui.theme.AmberWarning
 import com.example.ui.theme.CyanPrimary
+import com.example.vpn.VpnConnectionStatus
+import com.example.vpn.VpnTunnelRouter
 import com.example.ui.theme.EmeraldSuccess
 import com.example.ui.theme.JetBrainsMonoFontFamily
 import com.example.ui.theme.RoseError
 import com.example.ui.theme.VioletInfo
+import kotlinx.coroutines.delay
 import java.io.ByteArrayInputStream
 
 @SuppressLint("SetJavaScriptEnabled")
@@ -122,6 +133,20 @@ fun AgentScreen(
     onResumeAiTask: (String) -> Unit,
     onClearAiMemory: () -> Unit,
     onControlAiBrowser: (String) -> Unit = {},
+    onToggleAgentLiveSelector: (Boolean) -> Unit = {},
+    onUpdateAgentScrollStops: (List<Int>, Int) -> Unit = { _, _ -> },
+    onAddAgentClickSelector: (String) -> Unit = {},
+    onRemoveAgentClickSelector: (String) -> Unit = {},
+    onAgentLiveActionRecorded: (RecordedActionEvent) -> Unit = {},
+    onTestClickSelector: (String) -> Unit = {},
+    onOpenVpn: () -> Unit = {},
+    onAgentWebViewError: (String, String) -> Unit = { _, _ -> },
+    onToggleAutoAdTest: (Boolean) -> Unit = {},
+    onScanWebsiteAds: (String?) -> Unit = {},
+    onTestWebsiteAds: (String?) -> Unit = {},
+    onSelectAdTestViewport: (AdTestViewport) -> Unit = {},
+    onAdTestUrlChange: (String) -> Unit = {},
+    onClearAdTestHistory: () -> Unit = {},
     modifier: Modifier = Modifier
 ) {
     val context = LocalContext.current
@@ -130,6 +155,7 @@ fun AgentScreen(
     val currentStagingOrigin by rememberUpdatedState(state.stagingAdServerUrl)
     val currentOnBlocked by rememberUpdatedState(onBlockedAdRequest)
     val currentOnBrowserNote by rememberUpdatedState(onAgentBrowserNote)
+    val currentOnAgentWebViewError by rememberUpdatedState(onAgentWebViewError)
 
     var pageProgress by remember { mutableFloatStateOf(0f) }
     var isWebLoading by remember { mutableStateOf(false) }
@@ -143,13 +169,29 @@ fun AgentScreen(
         WebView(context).apply {
             settings.javaScriptEnabled = true
             settings.domStorageEnabled = true
+            settings.databaseEnabled = true
+            settings.loadsImagesAutomatically = true
+            settings.mediaPlaybackRequiresUserGesture = false
             settings.allowFileAccess = false
             settings.allowContentAccess = false
             settings.setSupportMultipleWindows(false)
-            settings.mixedContentMode = WebSettings.MIXED_CONTENT_NEVER_ALLOW
+            settings.mixedContentMode = WebSettings.MIXED_CONTENT_COMPATIBILITY_MODE
             settings.cacheMode = WebSettings.LOAD_NO_CACHE
             settings.useWideViewPort = true
             settings.loadWithOverviewMode = true
+            CookieManager.getInstance().setAcceptCookie(true)
+        }
+    }
+
+    LaunchedEffect(agentWebView, state.blockThirdPartyAds) {
+        agentWebView.settings.javaScriptCanOpenWindowsAutomatically = !state.blockThirdPartyAds
+        agentWebView.settings.mixedContentMode = if (state.blockThirdPartyAds) {
+            WebSettings.MIXED_CONTENT_NEVER_ALLOW
+        } else {
+            WebSettings.MIXED_CONTENT_COMPATIBILITY_MODE
+        }
+        runCatching {
+            CookieManager.getInstance().setAcceptThirdPartyCookies(agentWebView, !state.blockThirdPartyAds)
         }
     }
 
@@ -231,6 +273,23 @@ fun AgentScreen(
             ) {
                 if (request?.isForMainFrame == true) {
                     isWebLoading = false
+                    val desc = error?.description?.toString()?.takeIf { it.isNotBlank() } ?: "WebView load failed"
+                    currentOnAgentWebViewError(desc, request.url?.toString().orEmpty())
+                }
+            }
+
+            override fun onReceivedHttpError(
+                view: WebView?,
+                request: WebResourceRequest?,
+                errorResponse: WebResourceResponse?
+            ) {
+                val code = errorResponse?.statusCode ?: 0
+                if (request?.isForMainFrame == true && VpnTunnelRouter.isProxyHttpFailure(code, VpnTunnelRouter.activeProxyRule != null)) {
+                    isWebLoading = false
+                    currentOnAgentWebViewError(
+                        "ERR_PROXY_CONNECTION_FAILED: Proxy returned HTTP $code",
+                        request.url?.toString().orEmpty()
+                    )
                 }
             }
         }
@@ -252,6 +311,21 @@ fun AgentScreen(
         val target = state.agentActiveUrl
         if (SecurityGuards.isSafeWebViewNavigation(target, allowSandboxAsset = true)) {
             agentWebView.loadUrl(target)
+        }
+    }
+
+    LaunchedEffect(isWebLoading, state.agentActiveUrl) {
+        val target = state.agentActiveUrl
+        if (isWebLoading && VpnTunnelRouter.activeProxyRule != null && !target.startsWith("file:///android_asset")) {
+            delay(7_500L)
+            if (isWebLoading && VpnTunnelRouter.activeProxyRule != null) {
+                isWebLoading = false
+                agentWebView.stopLoading()
+                currentOnAgentWebViewError(
+                    "ERR_PROXY_CONNECTION_FAILED: Relay timed out after 7.5s",
+                    target
+                )
+            }
         }
     }
 
@@ -310,62 +384,21 @@ fun AgentScreen(
     LaunchedEffect(state.agentPendingClickToken) {
         val rawSel = state.agentPendingSelectorClick
         if (state.agentPendingClickToken > 0 && !rawSel.isNullOrBlank()) {
-            val escaped = rawSel.replace("\\", "\\\\").replace("'", "\\'")
             val isStaging = state.agentActiveUrl == SecurityGuards.SAFE_SANDBOX_ASSET_URL ||
                 SecurityGuards.isAllowedStagingOrigin(state.agentActiveUrl, state.stagingAdServerUrl)
-            val clickJs = """
-                (function() {
-                  var q = '$escaped';
-                  var el = null;
-                  if (q.indexOf('//') === 0 || q.indexOf('(//') === 0) {
-                    try {
-                      el = document.evaluate(q, document, null, XPathResult.FIRST_ORDERED_NODE_TYPE, null).singleNodeValue;
-                    } catch(e) {}
-                  }
-                  if (!el) {
-                    try { el = document.querySelector(q); } catch(e) {}
-                  }
-                  if (!el) {
-                    var needle = q.toLowerCase().trim();
-                    var candidates = Array.from(document.querySelectorAll('a, button, [role="button"], [role="link"], input[type="submit"], input[type="button"]'));
-                    var visibleCandidates = candidates.filter(function(c) {
-                      var cs = window.getComputedStyle(c);
-                      if (!cs || cs.display === 'none' || cs.visibility === 'hidden') return false;
-                      var r = c.getBoundingClientRect();
-                      return r.width > 0 && r.height > 0;
-                    });
-                    var pool = visibleCandidates.length ? visibleCandidates : candidates;
-                    el = pool.find(function(c) {
-                      var t = (c.innerText || c.value || c.getAttribute('aria-label') || c.getAttribute('title') || '').trim().toLowerCase();
-                      return t === needle;
-                    }) || pool.find(function(c) {
-                      var t = (c.innerText || c.value || c.getAttribute('aria-label') || c.getAttribute('title') || c.getAttribute('href') || '').trim().toLowerCase();
-                      return t.indexOf(needle) !== -1;
-                    });
-                  }
-                  if (!el) return 'not_found';
-                  var href = (el.getAttribute('href') || '') + ' ' + (el.closest('a') ? (el.closest('a').getAttribute('href') || '') : '');
-                  var cls = ((el.className || '') + ' ' + (el.id || '')).toLowerCase();
-                  var isAd = cls.indexOf('adsbygoogle') !== -1 || cls.indexOf('adsterra') !== -1 ||
-                    href.indexOf('doubleclick') !== -1 || href.indexOf('googlesyndication') !== -1 ||
-                    el.hasAttribute('data-mock-ad') || el.hasAttribute('data-staging-test-ad');
-                  if (isAd && ${!isStaging}) return 'blocked_ad';
-                  el.scrollIntoView({ behavior: 'smooth', block: 'center' });
-                  el.click();
-                  var txt = (el.innerText || el.value || el.getAttribute('aria-label') || '').trim().slice(0, 40);
-                  return 'clicked:' + el.tagName.toLowerCase() + (txt ? ' (' + txt + ')' : '');
-                })();
-            """.trimIndent()
-            agentWebView.evaluateJavascript(clickJs) { raw ->
-                val res = raw?.trim('"', ' ').orEmpty()
-                when {
-                    res.startsWith("clicked:") -> onSelectorClickResult("Clicked <${res.removePrefix("clicked:")}> for '$rawSel'")
-                    res == "blocked_ad" -> {
-                        onBlockedAdRequest("Blocked selector click on ad element: $rawSel")
-                        onSelectorClickResult("Blocked third-party ad click for '$rawSel'")
-                    }
-                    else -> onSelectorClickResult("Element not found for '$rawSel'")
+            val outcome = WebViewClickExecutor.performReliableClick(
+                webView = agentWebView,
+                rawSelector = rawSel,
+                allowAdElements = !state.blockThirdPartyAds,
+                isStagingFixture = isStaging
+            )
+            when {
+                outcome.clicked -> onSelectorClickResult(outcome.detail)
+                outcome.blockedAd -> {
+                    onBlockedAdRequest("Blocked selector click on ad element: $rawSel")
+                    onSelectorClickResult("Blocked third-party ad click for '$rawSel'")
                 }
+                else -> onSelectorClickResult("Element not found for '$rawSel'")
             }
         }
     }
@@ -379,7 +412,7 @@ fun AgentScreen(
               var targetY = Math.max(0, Math.round((h > 0 ? h : 480) * ($pct / 100.0)));
               window.scrollTo({ top: targetY, behavior: 'smooth' });
               var secs = document.querySelectorAll('section, article, header, main, div.hero, div.metric').length;
-              var ads = document.querySelectorAll('[data-mock-ad="true"], [data-staging-test-ad="true"], [id*="ad"], [class*="ad-"]').length;
+              var ads = document.querySelectorAll('[data-mock-ad="true"], [data-staging-test-ad="true"], [id*="ad"], [class*="ad-"], ins.adsbygoogle, iframe').length;
               return secs + '|' + ads;
             })();
         """.trimIndent()
@@ -422,8 +455,8 @@ fun AgentScreen(
                         onStagingAdTap("staging-fixture-slot")
                     }
                 }
-            } else {
-                // Real external sites: never tap real third-party ads; report safety block
+            } else if (state.blockThirdPartyAds) {
+                // Only record Ad Guard block when Block Third-Party Ads is actually ON
                 onStagingAdTap("real-site-blocked-check")
             }
         }
@@ -549,6 +582,38 @@ fun AgentScreen(
                                 Icon(Icons.Rounded.PlayArrow, contentDescription = null, modifier = Modifier.size(18.dp))
                                 Spacer(modifier = Modifier.width(6.dp))
                                 Text("Run Local QA")
+                            }
+                        }
+
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .horizontalScroll(rememberScrollState()),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            val vpn = state.vpnState
+                            val vpnColor = when (vpn.connectionStatus) {
+                                VpnConnectionStatus.CONNECTED -> EmeraldSuccess
+                                VpnConnectionStatus.CONNECTING, VpnConnectionStatus.RECONNECTING -> CyanPrimary
+                                VpnConnectionStatus.ERROR -> RoseError
+                                VpnConnectionStatus.DISCONNECTED,
+                                VpnConnectionStatus.PAUSED_WAITING_NETWORK,
+                                VpnConnectionStatus.DISCONNECTING -> AmberWarning
+                            }
+                            GlassPillBadge(
+                                text = "VPN: ${vpn.activeCountryFlag} ${vpn.connectionStatus.label}${vpn.publicIpInfo?.ipAddress?.let { " · $it" } ?: ""}",
+                                accentColor = vpnColor,
+                                leadingDot = true
+                            )
+                            OutlinedButton(
+                                onClick = onOpenVpn,
+                                modifier = Modifier.height(48.dp).testTag("agent_open_vpn_button"),
+                                shape = RoundedCornerShape(14.dp)
+                            ) {
+                                Icon(Icons.Rounded.VpnLock, contentDescription = null, modifier = Modifier.size(16.dp))
+                                Spacer(modifier = Modifier.width(4.dp))
+                                Text("VPN Manager", style = MaterialTheme.typography.labelSmall)
                             }
                         }
 
@@ -946,9 +1011,13 @@ fun AgentScreen(
                             )
                             Spacer(modifier = Modifier.width(8.dp))
                             Text(
-                                text = "${state.totalBlockedAdRequests} blocked",
+                                text = if (state.blockThirdPartyAds) {
+                                    "${state.totalBlockedAdRequests} blocked"
+                                } else {
+                                    "Ads Live"
+                                },
                                 style = MaterialTheme.typography.labelSmall.copy(fontFamily = JetBrainsMonoFontFamily),
-                                color = AmberWarning,
+                                color = if (state.blockThirdPartyAds) AmberWarning else EmeraldSuccess,
                                 fontWeight = FontWeight.Bold
                             )
                         }
@@ -966,7 +1035,42 @@ fun AgentScreen(
                     onTestSingleDevice = onAgentTestSingleDevice,
                     onAction = onAgentAction,
                     onToggleStagingTap = onToggleStagingTap,
-                    onToggleBlockThirdPartyAds = onToggleAdGuard
+                    onToggleBlockThirdPartyAds = onToggleAdGuard,
+                    onToggleLiveSelector = onToggleAgentLiveSelector,
+                    onUpdateScrollStops = onUpdateAgentScrollStops,
+                    onAddClickSelector = onAddAgentClickSelector,
+                    onRemoveClickSelector = onRemoveAgentClickSelector,
+                    onLiveActionRecorded = onAgentLiveActionRecorded,
+                    onBlockedAdRequest = onBlockedAdRequest,
+                    onTestClickSelector = onTestClickSelector,
+                    onSyncBrowserUrl = { url -> onAgentBrowserNote("Agent live URL synced -> $url", null) },
+                    onWebViewError = onAgentWebViewError
+                )
+            }
+
+            // AI Website Ad Testing Automation (Agent Tab Deployment)
+            item {
+                AutoAdTestStrip(
+                    state = state,
+                    activePageUrl = state.agentActiveUrl,
+                    tagPrefix = "agent",
+                    onToggleAutoAdTest = onToggleAutoAdTest,
+                    onTestAdsNow = onTestWebsiteAds,
+                    onScanAdsNow = onScanWebsiteAds,
+                    onSelectViewport = onSelectAdTestViewport
+                )
+            }
+
+            item {
+                AdTestingSuitePanel(
+                    state = state,
+                    onUrlChange = onAdTestUrlChange,
+                    onSelectViewport = onSelectAdTestViewport,
+                    onToggleAutoAdTest = onToggleAutoAdTest,
+                    onScanAds = onScanWebsiteAds,
+                    onTestAds = onTestWebsiteAds,
+                    onClearHistory = onClearAdTestHistory,
+                    tagPrefix = "agent_ad_suite"
                 )
             }
 

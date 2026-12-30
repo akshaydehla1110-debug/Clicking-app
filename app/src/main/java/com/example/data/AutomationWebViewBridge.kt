@@ -6,6 +6,7 @@ import android.graphics.Bitmap
 import android.graphics.Canvas
 import android.os.Build
 import android.view.ViewGroup
+import android.webkit.CookieManager
 import android.webkit.JavascriptInterface
 import android.webkit.RenderProcessGoneDetail
 import android.webkit.WebChromeClient
@@ -18,6 +19,7 @@ import android.webkit.WebViewClient
 import android.widget.FrameLayout
 import com.example.model.InspectedElementInfo
 import com.example.model.SelectorType
+import com.example.vpn.VpnTunnelRouter
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
@@ -46,7 +48,8 @@ class AutomationWebViewBridge(
     private val onBlockedAd: (String) -> Unit,
     private val onLog: (String) -> Unit,
     private val onElementInspected: (InspectedElementInfo) -> Unit,
-    private val onCrashDetected: (String) -> Unit
+    private val onCrashDetected: (String) -> Unit,
+    private val onProxyNetworkError: (String, String) -> Unit = { _, _ -> }
 ) {
     private var activeWebView: WebView? = null
     private var hostContainerRef: WeakReference<FrameLayout>? = null
@@ -108,13 +111,25 @@ class AutomationWebViewBridge(
         val wv = WebView(context).apply {
             settings.javaScriptEnabled = true
             settings.domStorageEnabled = true
+            settings.databaseEnabled = true
+            settings.loadsImagesAutomatically = true
+            settings.mediaPlaybackRequiresUserGesture = false
             settings.allowFileAccess = false
             settings.allowContentAccess = false
             settings.setSupportMultipleWindows(false)
-            settings.mixedContentMode = WebSettings.MIXED_CONTENT_NEVER_ALLOW
+            settings.javaScriptCanOpenWindowsAutomatically = !isAdGuardEnabled()
+            settings.mixedContentMode = if (isAdGuardEnabled()) {
+                WebSettings.MIXED_CONTENT_NEVER_ALLOW
+            } else {
+                WebSettings.MIXED_CONTENT_COMPATIBILITY_MODE
+            }
             settings.cacheMode = WebSettings.LOAD_NO_CACHE
             settings.useWideViewPort = true
             settings.loadWithOverviewMode = true
+            CookieManager.getInstance().setAcceptCookie(true)
+            runCatching {
+                CookieManager.getInstance().setAcceptThirdPartyCookies(this, !isAdGuardEnabled())
+            }
             addJavascriptInterface(InspectorJsBridge(), "TabPulseInspector")
 
             webViewClient = object : WebViewClient() {
@@ -173,6 +188,23 @@ class AutomationWebViewBridge(
                 ) {
                     if (request?.isForMainFrame == true) {
                         val desc = error?.description?.toString() ?: "Network load failure"
+                        onProxyNetworkError(desc, request.url?.toString().orEmpty())
+                        pendingPageLoad?.complete(StepOutcome.Failure("Page load failed: $desc", isRetryable = true))
+                        pendingPageLoad = null
+                    }
+                }
+
+                override fun onReceivedHttpError(
+                    view: WebView?,
+                    request: WebResourceRequest?,
+                    errorResponse: WebResourceResponse?
+                ) {
+                    val status = errorResponse?.statusCode ?: return
+                    if (request?.isForMainFrame == true &&
+                        VpnTunnelRouter.isProxyHttpFailure(status, VpnTunnelRouter.activeProxyRule != null)
+                    ) {
+                        val desc = "HTTP $status proxy tunnel error"
+                        onProxyNetworkError(desc, request.url?.toString().orEmpty())
                         pendingPageLoad?.complete(StepOutcome.Failure("Page load failed: $desc", isRetryable = true))
                         pendingPageLoad = null
                     }
@@ -238,6 +270,14 @@ class AutomationWebViewBridge(
         val wv = ensureSessionOpen()
         val deferred = CompletableDeferred<StepOutcome>()
         withContext(Dispatchers.Main) {
+            val guardOn = isAdGuardEnabled()
+            wv.settings.javaScriptCanOpenWindowsAutomatically = !guardOn
+            wv.settings.mixedContentMode = if (guardOn) {
+                WebSettings.MIXED_CONTENT_NEVER_ALLOW
+            } else {
+                WebSettings.MIXED_CONTENT_COMPATIBILITY_MODE
+            }
+            runCatching { CookieManager.getInstance().setAcceptThirdPartyCookies(wv, !guardOn) }
             pendingPageLoad?.cancel()
             pendingPageLoad = deferred
             currentUrl = resolved
@@ -251,6 +291,9 @@ class AutomationWebViewBridge(
             deferred.await()
         }
         return outcome ?: run {
+            if (VpnTunnelRouter.activeProxyRule != null) {
+                onProxyNetworkError("ERR_TIMED_OUT", resolved)
+            }
             withContext(Dispatchers.Main) {
                 pendingPageLoad = null
                 wv.stopLoading()
@@ -370,58 +413,36 @@ class AutomationWebViewBridge(
         }
 
         val deadline = System.currentTimeMillis() + timeoutSeconds.coerceIn(1, 120) * 1000L
-        val findExpr = buildFindElementJs(selectorType, cleanSel)
-        val inspectAndClickJs = """
-            (function() {
-              var el = $findExpr;
-              if (!el) return 'MISSING';
-              var st = window.getComputedStyle(el);
-              var r = el.getBoundingClientRect();
-              if (st.display === 'none' || st.visibility === 'hidden' || (r.width === 0 && r.height === 0)) {
-                return 'NOT_VISIBLE';
-              }
-              var href = el.getAttribute('href') || (el.closest('a') ? el.closest('a').getAttribute('href') : '') || '';
-              var cls = (el.className || '').toString().toLowerCase();
-              var id = (el.id || '').toLowerCase();
-              var isAdEl = el.hasAttribute('data-ad-client') || el.hasAttribute('data-ad-slot') ||
-                           cls.indexOf('adsbygoogle') !== -1 || id.indexOf('google_ads') !== -1 ||
-                           /doubleclick\.net|googlesyndication\.com|googleadservices\.com|taboola\.com|outbrain\.com|criteo\.|\/aclk\?|\/pagead\//i.test(href);
-              if (isAdEl) {
-                return 'BLOCKED_AD:' + href;
-              }
-              el.scrollIntoView({ behavior: 'smooth', block: 'center' });
-              el.click();
-              return 'CLICKED:' + el.tagName + (el.id ? '#' + el.id : '');
-            })();
-        """.trimIndent()
+        val isStaging = currentUrl == SecurityGuards.SAFE_SANDBOX_ASSET_URL ||
+            SecurityGuards.isAllowedStagingOrigin(currentUrl, getStagingOrigin())
 
-        var lastStatus = "MISSING"
         while (System.currentTimeMillis() <= deadline) {
-            val res = evalJs(wv, inspectAndClickJs)
+            val outcome = WebViewClickExecutor.performReliableClick(
+                webView = wv,
+                rawSelector = cleanSel,
+                allowAdElements = !isAdGuardEnabled(),
+                isStagingFixture = isStaging
+            )
             when {
-                res.startsWith("CLICKED:") -> {
-                    delay(300L)
-                    return StepOutcome.Success("Clicked ${res.removePrefix("CLICKED:")} [$selectorType: $cleanSel]")
+                outcome.clicked -> {
+                    delay(280L)
+                    return StepOutcome.Success("${outcome.detail} [$selectorType]")
                 }
-                res.startsWith("BLOCKED_AD:") -> {
-                    val detail = res.removePrefix("BLOCKED_AD:")
-                    onBlockedAd("Blocked automated click on third-party ad container ($detail)")
+                outcome.blockedAd -> {
+                    onBlockedAd("Blocked automated click on third-party ad container (${outcome.detail})")
                     return StepOutcome.Failure(
                         "Safety policy blocked automated click on third-party ad element",
                         isRetryable = false
                     )
                 }
-                else -> lastStatus = res
             }
             delay(300L)
         }
 
-        val errorMsg = if (lastStatus == "NOT_VISIBLE") {
-            "Element found but not visible [$selectorType: $cleanSel]"
-        } else {
-            "Element not found after ${timeoutSeconds}s [$selectorType: $cleanSel]"
-        }
-        return StepOutcome.Failure(errorMsg, isRetryable = true)
+        return StepOutcome.Failure(
+            "Element not found after ${timeoutSeconds}s [$selectorType: $cleanSel]",
+            isRetryable = true
+        )
     }
 
     suspend fun captureScreenshot(label: String): String? = withContext(Dispatchers.Main) {

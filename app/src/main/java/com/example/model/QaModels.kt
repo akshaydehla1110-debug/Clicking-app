@@ -1,6 +1,8 @@
 package com.example.model
 
 import androidx.compose.runtime.Immutable
+import com.example.vpn.VpnBridgeStatus
+import com.example.vpn.VpnState
 import java.util.UUID
 
 enum class SessionState(val label: String) {
@@ -93,6 +95,7 @@ enum class AppDestination(val route: String, val label: String) {
     AUTOMATION("automation", "Studio"),
     BROWSER("browser", "Browser"),
     AGENT("agent", "Agent"),
+    VPN("vpn", "VPN Manager"),
     PROXIES("proxies", "Proxies"),
     LAB("lab", "Lab"),
     LOGS("logs", "Logs"),
@@ -235,7 +238,9 @@ data class QaTabRecord(
     val loadDurationMs: Long? = null,
     val blockedRequests: Int = 0,
     val errorMessage: String? = null,
-    val title: String = ""
+    val title: String = "",
+    val vpnCountryCode: String? = null,
+    val vpnServerHost: String? = null
 )
 
 data class LogEntry(
@@ -321,6 +326,7 @@ data class QaUiState(
     val autoProxyProtocolFilter: ProxyProtocol? = null,
     val autoProxyCountryFilter: String? = null,
     val autoFailoverOnError: Boolean = true,
+    val autoMatchProxyToVpnCountry: Boolean = true,
     val autoSelectSummary: String = "Auto-selection ready",
     val dwellDurationSeconds: Int = 60,
     val maxCycles: Int = 0, // 0 = continuous until stopped
@@ -423,7 +429,33 @@ data class QaUiState(
     val aiBrowserStatus: AiBrowserStatusUi = AiBrowserStatusUi(),
     val aiBrowserActionFeed: List<String> = emptyList(),
     val isTestingAiIntegrations: Boolean = false,
-    val aiBrainStatusMessage: String? = null
+    val aiBrainStatusMessage: String? = null,
+    // Advanced VPN Manager + Full Automation Bridge
+    val vpnState: VpnState = VpnState(),
+    val vpnBridgeStatus: VpnBridgeStatus = VpnBridgeStatus(),
+    // Console (Dashboard) Live Website Scroll & Click Selector
+    val consoleLiveSelectorExpanded: Boolean = false,
+    val consoleScrollDepthPct: Int = 65,
+    val consoleScrollDistancePx: Int = 450,
+    val consoleClickSelector: String = "",
+    val consoleLastRecordedNote: String? = null,
+    val consoleLiveReloadTrigger: Int = 0,
+    // Agent Live Website Scroll & Click Selector
+    val agentLiveSelectorExpanded: Boolean = false,
+    val agentConfiguredScrollStops: List<Int> = listOf(0, 30, 65, 95, 40),
+    val agentConfiguredScrollPx: Int = 480,
+    val agentConfiguredClickSelectors: List<String> = emptyList(),
+    val agentRecordedStepsSummary: String? = null,
+    // AI-Powered Website Ad Testing Automation System (deployed across all tabs)
+    val autoAdTestEnabled: Boolean = false,
+    val adTestViewport: AdTestViewport = AdTestViewport.MOBILE,
+    val adTestUrl: String = "local://safe_qa_page.html",
+    val adTestAuthorizedOwner: Boolean = true,
+    val isScanningAds: Boolean = false,
+    val isTestingAds: Boolean = false,
+    val latestAdTestReport: AdTestReportUi? = null,
+    val adTestHistory: List<AdTestReportUi> = emptyList(),
+    val adTestStatusMessage: String? = null
 ) {
     val selectedProxy: ProxyEntry?
         get() = proxies.firstOrNull { it.id == selectedProxyId }
@@ -452,3 +484,55 @@ data class QaUiState(
     val expectedClickCount: Int
         get() = testLedgerEvents.count { it.eventType == "TEST_CLICK" && it.expected }
 }
+
+enum class AdTestStatus(val label: String) {
+    PENDING("Pending"),
+    PASSED("Passed"),
+    FAILED("Failed")
+}
+
+enum class AdTestViewport(val label: String, val apiValue: String) {
+    MOBILE("Mobile", "mobile"),
+    DESKTOP("Desktop", "desktop")
+}
+
+data class DetectedAdUi(
+    val id: String,
+    val slotId: String,
+    val title: String,
+    val imageUrl: String = "",
+    val destinationUrl: String = "",
+    val clickableSelector: String = "",
+    val x: Int = 0,
+    val y: Int = 0,
+    val width: Int = 0,
+    val height: Int = 0,
+    val isVisible: Boolean = true,
+    val isClickable: Boolean = true,
+    val isSandboxOrMock: Boolean = false,
+    val isThirdPartyAdNetwork: Boolean = false,
+    val screenshotPath: String? = null,
+    val screenshotUrl: String? = null,
+    val status: AdTestStatus = AdTestStatus.PENDING,
+    val httpStatus: Int? = null,
+    val safetyMode: String = "PENDING_SCAN",
+    val notes: String = ""
+)
+
+data class AdTestReportUi(
+    val runId: String,
+    val url: String,
+    val viewport: AdTestViewport,
+    val mode: String = "SCAN",
+    val pageTitle: String = "",
+    val fullScreenshotPath: String? = null,
+    val fullScreenshotUrl: String? = null,
+    val totalDetected: Int = 0,
+    val passedCount: Int = 0,
+    val failedCount: Int = 0,
+    val pendingCount: Int = 0,
+    val aiSummary: String = "",
+    val items: List<DetectedAdUi> = emptyList(),
+    val timestampMs: Long = System.currentTimeMillis()
+)
+

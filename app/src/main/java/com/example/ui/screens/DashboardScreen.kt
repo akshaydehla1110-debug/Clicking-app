@@ -75,9 +75,17 @@ import com.example.model.TabLifecycleState
 import androidx.compose.material.icons.rounded.AutoAwesome
 import androidx.compose.material.icons.rounded.Bolt
 import androidx.compose.material.icons.rounded.Science
+import androidx.compose.material.icons.rounded.TouchApp
 import androidx.compose.material.icons.rounded.Tune
+import androidx.compose.material.icons.rounded.VpnLock
+import com.example.model.AdTestViewport
+import com.example.model.RecordedActionEvent
+import com.example.ui.components.AdTestingSuitePanel
+import com.example.ui.components.AutoAdTestStrip
 import com.example.ui.components.CountdownRing
 import com.example.ui.components.GlassCard
+import com.example.ui.components.GlassPillBadge
+import com.example.ui.components.InlineLiveScrollClickSelector
 import com.example.ui.components.MetricTile
 import com.example.ui.components.SectionHeader
 import com.example.ui.components.SessionStatusPill
@@ -90,6 +98,7 @@ import com.example.ui.theme.EmeraldSuccess
 import com.example.ui.theme.JetBrainsMonoFontFamily
 import com.example.ui.theme.RoseError
 import com.example.ui.theme.VioletInfo
+import com.example.vpn.VpnConnectionStatus
 import kotlin.math.roundToInt
 
 @Composable
@@ -113,7 +122,22 @@ fun DashboardScreen(
     onOpenAgent: () -> Unit = {},
     onOpenStudio: () -> Unit = {},
     onOpenLab: () -> Unit = {},
+    onOpenVpn: () -> Unit = {},
     onAutoAssignDevice: () -> Unit = {},
+    onToggleConsoleLiveSelector: (Boolean) -> Unit = {},
+    onLoadConsoleLiveWebsite: (String) -> Unit = {},
+    onSetConsoleScrollConfig: (Int, Int) -> Unit = { _, _ -> },
+    onSetConsoleClickSelector: (String) -> Unit = {},
+    onConsoleLiveActionRecorded: (RecordedActionEvent) -> Unit = {},
+    onApplyConsoleScrollClickAndRun: () -> Unit = {},
+    onBlockedAdRequest: (String) -> Unit = {},
+    onWebViewProxyError: (String, String) -> Unit = { _, _ -> },
+    onToggleAutoAdTest: (Boolean) -> Unit = {},
+    onScanWebsiteAds: (String?) -> Unit = {},
+    onTestWebsiteAds: (String?) -> Unit = {},
+    onSelectAdTestViewport: (AdTestViewport) -> Unit = {},
+    onAdTestUrlChange: (String) -> Unit = {},
+    onClearAdTestHistory: () -> Unit = {},
     modifier: Modifier = Modifier
 ) {
     val isRunning = state.sessionState == SessionState.RUNNING
@@ -211,6 +235,12 @@ fun DashboardScreen(
                                 InfoLine(
                                     label = "PROXY",
                                     value = state.selectedProxy?.let { "${it.host}:${it.port}" } ?: "Direct (No proxy)"
+                                )
+                                val vpn = state.vpnState
+                                InfoLine(
+                                    label = "VPN TUNNEL",
+                                    value = "${vpn.activeCountryFlag} ${vpn.connectionStatus.label}" +
+                                        (vpn.publicIpInfo?.ipAddress?.let { " · $it" } ?: vpn.selectedServer?.let { " · ${it.hostname}" } ?: "")
                                 )
                                 val assignedProf = state.activeAutomationProfile
                                 InfoLine(
@@ -371,6 +401,26 @@ fun DashboardScreen(
                                 Text("QA Lab")
                             }
                         }
+
+                        Spacer(modifier = Modifier.height(8.dp))
+
+                        FilledTonalButton(
+                            onClick = onOpenVpn,
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .height(48.dp)
+                                .testTag("dashboard_open_vpn_button"),
+                            shape = RoundedCornerShape(16.dp)
+                        ) {
+                            Icon(Icons.Rounded.VpnLock, contentDescription = null, modifier = Modifier.size(18.dp))
+                            Spacer(modifier = Modifier.width(6.dp))
+                            val vpnBadge = if (state.vpnState.connectionStatus == VpnConnectionStatus.CONNECTED) {
+                                "${state.vpnState.activeCountryFlag} VPN Connected (${state.vpnState.publicIpInfo?.ipAddress ?: state.vpnState.selectedServer?.hostname ?: "Active"})"
+                            } else {
+                                "VPN Manager · ${state.vpnState.connectionStatus.label}"
+                            }
+                            Text(vpnBadge, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                        }
                     }
                 }
             }
@@ -450,13 +500,11 @@ fun DashboardScreen(
                 }
             }
 
-            // Target URL & Safety Modes Card
+            // Target URL & Safety Modes Card (Liquid Glass)
             item {
-                Surface(
+                GlassCard(
                     modifier = Modifier.fillMaxWidth(),
-                    shape = MaterialTheme.shapes.medium,
-                    color = MaterialTheme.colorScheme.surface,
-                    border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant)
+                    tintColor = CyanPrimary
                 ) {
                     Column(
                         modifier = Modifier.padding(16.dp),
@@ -622,13 +670,11 @@ fun DashboardScreen(
                 }
             }
 
-            // Timer & Cycle Configuration Card
+            // Timer & Cycle Configuration Card (Liquid Glass)
             item {
-                Surface(
+                GlassCard(
                     modifier = Modifier.fillMaxWidth(),
-                    shape = MaterialTheme.shapes.medium,
-                    color = MaterialTheme.colorScheme.surface,
-                    border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant)
+                    tintColor = VioletInfo
                 ) {
                     Column(
                         modifier = Modifier.padding(16.dp),
@@ -728,13 +774,11 @@ fun DashboardScreen(
                 }
             }
 
-            // Tab Lifecycle Progression Card
+            // Tab Lifecycle Progression + Interactive Live Website Scroll/Click Card (Liquid Glass)
             item {
-                Surface(
+                GlassCard(
                     modifier = Modifier.fillMaxWidth(),
-                    shape = MaterialTheme.shapes.medium,
-                    color = MaterialTheme.colorScheme.surface,
-                    border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant)
+                    tintColor = CyanPrimary
                 ) {
                     Column(
                         modifier = Modifier.padding(16.dp),
@@ -780,7 +824,7 @@ fun DashboardScreen(
                                 val bg = when {
                                     active -> CyanPrimary.copy(alpha = 0.22f)
                                     completed -> EmeraldContainer
-                                    else -> MaterialTheme.colorScheme.surfaceContainerHigh
+                                    else -> Color(0x660B1528)
                                 }
                                 val fg = when {
                                     active -> CyanPrimary
@@ -789,11 +833,11 @@ fun DashboardScreen(
                                 }
                                 Surface(
                                     modifier = Modifier.weight(1f),
-                                    shape = RoundedCornerShape(8.dp),
+                                    shape = RoundedCornerShape(10.dp),
                                     color = bg,
                                     border = BorderStroke(
                                         1.dp,
-                                        if (active) CyanPrimary.copy(alpha = 0.6f) else Color.Transparent
+                                        if (active) CyanPrimary.copy(alpha = 0.65f) else Color(0x1FFFFFFF)
                                     )
                                 ) {
                                     Row(
@@ -818,17 +862,87 @@ fun DashboardScreen(
                                 }
                             }
                         }
+
+                        // Toggle for Interactive Live Website Scroll & Click Selector directly in Console
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            GlassPillBadge(
+                                text = "Scroll ${state.consoleScrollDepthPct}% · Click: ${state.consoleClickSelector.ifBlank { "None" }.take(18)}",
+                                accentColor = CyanPrimary
+                            )
+                            FilledTonalButton(
+                                onClick = { onToggleConsoleLiveSelector(!state.consoleLiveSelectorExpanded) },
+                                modifier = Modifier
+                                    .height(48.dp)
+                                    .testTag("console_live_selector_toggle"),
+                                shape = RoundedCornerShape(14.dp)
+                            ) {
+                                Icon(Icons.Rounded.TouchApp, contentDescription = null, modifier = Modifier.size(16.dp))
+                                Spacer(modifier = Modifier.width(5.dp))
+                                Text(if (state.consoleLiveSelectorExpanded) "Hide Live Pick" else "Live Scroll & Click")
+                            }
+                        }
+
+                        if (state.consoleLiveSelectorExpanded) {
+                            InlineLiveScrollClickSelector(
+                                title = "Console Live Scroll & Click Selector",
+                                initialUrl = if (state.safeTestMode) "local://safe_qa_page.html" else state.targetUrl,
+                                scrollDepthPct = state.consoleScrollDepthPct,
+                                scrollDistancePx = state.consoleScrollDistancePx,
+                                clickSelector = state.consoleClickSelector,
+                                lastNote = state.consoleLastRecordedNote,
+                                blockThirdPartyAds = state.blockThirdPartyAds,
+                                stagingOrigin = state.stagingAdServerUrl,
+                                reloadTrigger = state.consoleLiveReloadTrigger,
+                                onLoadUrl = onLoadConsoleLiveWebsite,
+                                onScrollConfigChange = onSetConsoleScrollConfig,
+                                onClickSelectorChange = onSetConsoleClickSelector,
+                                onActionRecorded = onConsoleLiveActionRecorded,
+                                onBlockedAd = onBlockedAdRequest,
+                                onWebViewError = onWebViewProxyError,
+                                onApplyAndRun = onApplyConsoleScrollClickAndRun,
+                                runButtonLabel = "Sync Scroll/Click & Run Automation",
+                                tagPrefix = "console_selector"
+                            )
+                        }
                     }
                 }
             }
 
-            // Recent Activity Preview
+            // AI Website Ad Testing Automation (Console Tab Deployment)
             item {
-                Surface(
+                AutoAdTestStrip(
+                    state = state,
+                    activePageUrl = if (state.safeTestMode) "local://safe_qa_page.html" else state.targetUrl,
+                    tagPrefix = "console",
+                    onToggleAutoAdTest = onToggleAutoAdTest,
+                    onTestAdsNow = onTestWebsiteAds,
+                    onScanAdsNow = onScanWebsiteAds,
+                    onSelectViewport = onSelectAdTestViewport
+                )
+            }
+
+            item {
+                AdTestingSuitePanel(
+                    state = state,
+                    onUrlChange = onAdTestUrlChange,
+                    onSelectViewport = onSelectAdTestViewport,
+                    onToggleAutoAdTest = onToggleAutoAdTest,
+                    onScanAds = onScanWebsiteAds,
+                    onTestAds = onTestWebsiteAds,
+                    onClearHistory = onClearAdTestHistory,
+                    tagPrefix = "console_ad_suite"
+                )
+            }
+
+            // Recent Activity Preview (Liquid Glass)
+            item {
+                GlassCard(
                     modifier = Modifier.fillMaxWidth(),
-                    shape = MaterialTheme.shapes.medium,
-                    color = MaterialTheme.colorScheme.surface,
-                    border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant)
+                    tintColor = EmeraldSuccess
                 ) {
                     Column(
                         modifier = Modifier.padding(16.dp),

@@ -112,6 +112,7 @@ fun ProxiesScreen(
     onToggleAutoRotatePerTab: (Boolean) -> Unit,
     onSelectStrategy: (ProxySelectionStrategy) -> Unit,
     onToggleAutoFailover: (Boolean) -> Unit,
+    onToggleAutoMatchVpn: (Boolean) -> Unit = {},
     modifier: Modifier = Modifier
 ) {
     val context = LocalContext.current
@@ -584,6 +585,28 @@ fun ProxiesScreen(
                                 checked = state.autoFailoverOnError,
                                 onCheckedChange = onToggleAutoFailover,
                                 modifier = Modifier.testTag("auto_failover_switch")
+                            )
+                        }
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.SpaceBetween
+                        ) {
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text("Auto-Match Proxy to VPN Country", style = MaterialTheme.typography.bodyMedium, fontWeight = FontWeight.Medium)
+                                val vpnCode = state.vpnState.selectedCountryCode
+                                    ?: state.vpnState.publicIpInfo?.countryCode
+                                    ?: "AUTO"
+                                Text(
+                                    "Automatically selects working proxy from ${state.vpnState.activeCountryFlag} $vpnCode when VPN region changes",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                )
+                            }
+                            Switch(
+                                checked = state.autoMatchProxyToVpnCountry,
+                                onCheckedChange = onToggleAutoMatchVpn,
+                                modifier = Modifier.testTag("auto_match_vpn_proxy_switch")
                             )
                         }
                         Surface(

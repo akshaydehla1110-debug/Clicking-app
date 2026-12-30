@@ -4,12 +4,14 @@ import android.app.Application
 import android.widget.FrameLayout
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
+import com.example.data.AdTestingApiClient
 import com.example.data.AgentCommandInterpreter
 import com.example.data.AiBrainApiClient
 import com.example.data.AutomationEngine
 import com.example.data.AutomationWebViewBridge
 import com.example.data.AutonomousAgentApiClient
 import com.example.data.LambdaTestApiClient
+import com.example.data.OnDeviceAdTester
 import com.example.data.OnDeviceOnlineAgent
 import com.example.data.ParsedAgentAction
 import com.example.data.ProxyChecker
@@ -21,6 +23,8 @@ import com.example.data.local.ProxyRepository
 import com.example.data.local.QaLedgerEventEntity
 import com.example.data.local.QaLedgerRepository
 import com.example.data.local.TabPulseDatabase
+import com.example.model.AdTestReportUi
+import com.example.model.AdTestViewport
 import com.example.model.AgentSessionUi
 import com.example.model.AgentStatusUi
 import com.example.model.AiTaskUi
@@ -47,6 +51,18 @@ import com.example.model.RepeatMode
 import com.example.model.SelectorType
 import com.example.model.SessionState
 import com.example.model.TabLifecycleState
+import com.example.vpn.AutomationVpnPolicy
+import com.example.vpn.CountryTier
+import com.example.vpn.VpnAutomationBridge
+import com.example.vpn.VpnCountryCatalog
+import com.example.vpn.VpnEventLogger
+import com.example.vpn.VpnManager
+import com.example.vpn.VpnProfile
+import com.example.vpn.VpnRepository
+import com.example.vpn.VpnSessionCoordinator
+import com.example.vpn.VpnStartPrepResult
+import com.example.vpn.VpnState
+import com.example.vpn.VpnTunnelRouter
 import org.json.JSONArray
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.async
@@ -59,7 +75,9 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.Semaphore
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.sync.withPermit
 import okhttp3.WebSocket
 import org.json.JSONObject
@@ -75,6 +93,8 @@ class QaViewModel(application: Application) : AndroidViewModel(application) {
     private val proxyRepository = ProxyRepository(db.proxyDao())
     private val ledgerRepository = QaLedgerRepository(db.qaLedgerDao())
     private val automationRepository = AutomationRepository(db.automationDao())
+    private val vpnRepository = VpnRepository(db.vpnDao())
+    private val vpnEventLogger = VpnEventLogger(db.vpnDao(), viewModelScope) { sev, tag, msg -> appendLog(sev, tag, msg) }
 
     private val _uiState = MutableStateFlow(QaUiState())
     val uiState: StateFlow<QaUiState> = _uiState.asStateFlow()
@@ -95,14 +115,112 @@ class QaViewModel(application: Application) : AndroidViewModel(application) {
         },
         onCrashDetected = { reason ->
             automationEngine.handleWebViewCrash(reason)
+        },
+        onProxyNetworkError = { desc, url ->
+            handleWebViewProxyError(desc, url)
         }
     )
+
+    private val adTestingApiClient = AdTestingApiClient()
+    private val onDeviceAdTester = OnDeviceAdTester(application.applicationContext)
+    private val vpnSyncMutex = Mutex()
+    private var lastSyncedVpnCountry: String? = null
+    private var adTestingJob: Job? = null
 
     private val automationEngine = AutomationEngine(
         scope = viewModelScope,
         webViewBridge = automationWebViewBridge,
         repository = automationRepository,
         onLog = { sev, tag, msg -> appendLog(sev, tag, msg) }
+    )
+
+    private val vpnManager = VpnManager(
+        context = application.applicationContext,
+        repository = vpnRepository,
+        eventLogger = vpnEventLogger,
+        settingsStore = settingsStore,
+        scope = viewModelScope,
+        onAppLog = { sev, tag, msg -> appendLog(sev, tag, msg) }
+    )
+
+    private val vpnSessionCoordinator = VpnSessionCoordinator(
+        vpnManager = vpnManager,
+        onAppLog = { sev, tag, msg -> appendLog(sev, tag, msg) }
+    )
+
+    private val vpnAutomationBridge = VpnAutomationBridge(
+        vpnManager = vpnManager,
+        eventLogger = vpnEventLogger,
+        scope = viewModelScope,
+        isAutomationActive = {
+            val s = _uiState.value
+            s.sessionState == SessionState.RUNNING ||
+                s.automationEngineStatus.runState == EngineRunState.RUNNING ||
+                s.automationEngineStatus.runState == EngineRunState.COOLDOWN ||
+                s.multiTabQueueStatus.isRunning ||
+                s.agentStatus.state == "RUNNING"
+        },
+        onPauseAutomation = { reason ->
+            if (_uiState.value.sessionState == SessionState.RUNNING) {
+                pausedFlag = true
+                _uiState.update { it.copy(sessionState = SessionState.PAUSED, statusBannerMessage = reason) }
+            }
+            if (_uiState.value.automationEngineStatus.runState == EngineRunState.RUNNING ||
+                _uiState.value.automationEngineStatus.runState == EngineRunState.COOLDOWN
+            ) {
+                automationEngine.pause()
+                if (_uiState.value.multiTabQueueStatus.isRunning) {
+                    _uiState.update {
+                        it.copy(
+                            multiTabQueueStatus = it.multiTabQueueStatus.copy(
+                                isPaused = true,
+                                currentActionLabel = reason
+                            )
+                        )
+                    }
+                }
+            }
+            if (_uiState.value.agentStatus.state == "RUNNING") {
+                onDeviceAgentPaused = true
+                _uiState.update {
+                    it.copy(
+                        agentStatus = it.agentStatus.copy(paused = true, state = "PAUSED"),
+                        agentStatusMessage = reason
+                    )
+                }
+            }
+            appendLog(LogSeverity.WARNING, "VPN_BRIDGE", reason)
+        },
+        onResumeAutomation = { reason ->
+            if (_uiState.value.sessionState == SessionState.PAUSED) {
+                pausedFlag = false
+                _uiState.update { it.copy(sessionState = SessionState.RUNNING, statusBannerMessage = reason) }
+            }
+            if (_uiState.value.automationEngineStatus.runState == EngineRunState.PAUSED) {
+                automationEngine.resume()
+                if (_uiState.value.multiTabQueueStatus.isRunning) {
+                    _uiState.update {
+                        it.copy(
+                            multiTabQueueStatus = it.multiTabQueueStatus.copy(
+                                isPaused = false,
+                                currentActionLabel = reason
+                            )
+                        )
+                    }
+                }
+            }
+            if (_uiState.value.agentStatus.state == "PAUSED") {
+                onDeviceAgentPaused = false
+                _uiState.update {
+                    it.copy(
+                        agentStatus = it.agentStatus.copy(paused = false, state = "RUNNING"),
+                        agentStatusMessage = reason
+                    )
+                }
+            }
+            appendLog(LogSeverity.INFO, "VPN_BRIDGE", reason)
+        },
+        onAppLog = { sev, tag, msg -> appendLog(sev, tag, msg) }
     )
 
     private var loopJob: Job? = null
@@ -113,8 +231,35 @@ class QaViewModel(application: Application) : AndroidViewModel(application) {
     private var multiTabQueueJob: Job? = null
     private var onDeviceAgentPaused: Boolean = false
     private var hasInitializedActiveProfile: Boolean = false
+    private var pendingVpnStartAction: (() -> Unit)? = null
 
     init {
+        vpnManager.setSavedProxiesProvider { _uiState.value.proxies }
+        vpnManager.initialize()
+        vpnAutomationBridge.startMonitoring()
+        viewModelScope.launch {
+            vpnManager.state.collect { vpn ->
+                _uiState.update { cur ->
+                    val tunnelChanged = cur.vpnState.isConnected != vpn.isConnected ||
+                        (vpn.isConnected && cur.vpnState.selectedServerId != vpn.selectedServerId)
+                    val shouldReload = tunnelChanged && !isAnyAutomationRunning()
+                    cur.copy(
+                        vpnState = vpn,
+                        webViewReloadToken = if (shouldReload) cur.webViewReloadToken + 1 else cur.webViewReloadToken
+                    )
+                }
+                val vpnCc = effectiveVpnCountryCode(vpn)
+                if (_uiState.value.autoMatchProxyToVpnCountry && !vpnCc.isNullOrBlank() && vpnCc != lastSyncedVpnCountry) {
+                    lastSyncedVpnCountry = vpnCc
+                    syncProxyWithVpnCountry(vpnCc)
+                }
+            }
+        }
+        viewModelScope.launch {
+            vpnAutomationBridge.bridgeStatus.collect { bridge ->
+                _uiState.update { it.copy(vpnBridgeStatus = bridge) }
+            }
+        }
         viewModelScope.launch {
             automationRepository.ensureBuiltInProfiles()
         }
@@ -241,6 +386,14 @@ class QaViewModel(application: Application) : AndroidViewModel(application) {
                     },
                     autoProxyCountryFilter = saved.autoProxyCountryFilter.takeIf { it.isNotBlank() },
                     autoFailoverOnError = saved.autoFailoverOnError,
+                    autoMatchProxyToVpnCountry = saved.autoMatchProxyToVpnCountry,
+                    autoAdTestEnabled = saved.autoAdTestEnabled,
+                    adTestViewport = if (saved.adTestViewport.equals("DESKTOP", ignoreCase = true)) {
+                        AdTestViewport.DESKTOP
+                    } else {
+                        AdTestViewport.MOBILE
+                    },
+                    adTestUrl = if (saved.safeTestMode) "local://safe_qa_page.html" else saved.targetUrl,
                     darkTheme = saved.darkTheme,
                     ltBackendUrl = saved.backendUrl,
                     agentAllowStagingTap = saved.agentAllowStagingTap,
@@ -323,12 +476,13 @@ class QaViewModel(application: Application) : AndroidViewModel(application) {
             val isRunning = state.agentStatus.state == "RUNNING"
             state.copy(
                 blockThirdPartyAds = enabled,
+                totalBlockedAdRequests = if (enabled) state.totalBlockedAdRequests else 0,
                 webViewReloadToken = state.webViewReloadToken + 1,
                 agentInspectToken = if (isRunning) state.agentInspectToken else state.agentInspectToken + 1,
                 agentLiveActionNote = if (enabled) {
                     "Ad Guard ON: real third-party ad requests & clicks blocked"
                 } else {
-                    "Ad Filter OFF: live WebView filter disabled (staging TEST_CLICK synced)"
+                    "Ad Filter OFF: live ads enabled in WebView"
                 },
                 stagingLabMessage = if (enabled) {
                     "Ad Guard ON (real third-party ad domains & clicks blocked; staging TEST_CLICK isolated)."
@@ -342,7 +496,7 @@ class QaViewModel(application: Application) : AndroidViewModel(application) {
             LogSeverity.INFO,
             "AD_GUARD",
             if (enabled) "Block Third-Party Ads turned ON: third-party ad domains & outbound clicks blocked."
-            else "Block Third-Party Ads turned OFF: live WebView ad-blocking filter disabled (TEST_CLICK staging synced)."
+            else "Block Third-Party Ads turned OFF: live WebView ad-blocking filter disabled (ads enabled)."
         )
     }
 
@@ -420,6 +574,22 @@ class QaViewModel(application: Application) : AndroidViewModel(application) {
         )
     }
 
+    fun setAutoMatchProxyToVpnCountry(enabled: Boolean) {
+        _uiState.update { it.copy(autoMatchProxyToVpnCountry = enabled) }
+        viewModelScope.launch { settingsStore.saveAutoMatchProxyToVpn(enabled) }
+        if (enabled) {
+            effectiveVpnCountryCode(_uiState.value.vpnState)?.let { cc ->
+                lastSyncedVpnCountry = cc
+                syncProxyWithVpnCountry(cc)
+            }
+        }
+        appendLog(
+            LogSeverity.PROXY,
+            "VPN_PROXY_SYNC",
+            if (enabled) "Auto-match proxy to selected VPN country enabled." else "Auto-match proxy to VPN country disabled."
+        )
+    }
+
     fun setDwellDuration(seconds: Int) {
         val clamped = seconds.coerceIn(5, 300)
         _uiState.update { state ->
@@ -448,9 +618,11 @@ class QaViewModel(application: Application) : AndroidViewModel(application) {
         if (current.sessionState == SessionState.RUNNING) return
 
         if (current.sessionState == SessionState.PAUSED) {
-            pausedFlag = false
-            _uiState.update { it.copy(sessionState = SessionState.RUNNING, statusBannerMessage = "QA loop resumed.") }
-            appendLog(LogSeverity.CYCLE, "SESSION", "Resumed controlled QA loop.")
+            runWithVpnGate("Console Loop") {
+                pausedFlag = false
+                _uiState.update { it.copy(sessionState = SessionState.RUNNING, statusBannerMessage = "QA loop resumed.") }
+                appendLog(LogSeverity.CYCLE, "SESSION", "Resumed controlled QA loop.")
+            }
             return
         }
 
@@ -468,6 +640,13 @@ class QaViewModel(application: Application) : AndroidViewModel(application) {
             validation.normalizedUrl
         }
 
+        runWithVpnGate("Console Loop") {
+            launchSessionLoopInternal(effectiveUrl)
+        }
+    }
+
+    private fun launchSessionLoopInternal(effectiveUrl: String) {
+        val current = _uiState.value
         pausedFlag = false
         skipRequested = false
 
@@ -538,7 +717,29 @@ class QaViewModel(application: Application) : AndroidViewModel(application) {
 
                 val tabId = snap.nextTabSequence
                 val cycleUrl = if (snap.safeTestMode) SecurityGuards.SAFE_SANDBOX_ASSET_URL else snap.targetUrl
-                val chosenProxy = if (snap.autoSelectWorkingProxy) {
+                val vpnNow = snap.vpnState
+                val availableCountries = vpnNow.countries
+                    .map { it.countryCode }
+                    .filter { !VpnCountryCatalog.isExcludedCountry(it, vpnNow.policy.excludeIndia) }
+                val pinnedVpnCountry = effectiveVpnCountryCode(vpnNow)
+                val shouldRotateCountries = vpnNow.policy.bindCountryPerTab &&
+                    vpnNow.selectedCountryCode == null &&
+                    !snap.autoMatchProxyToVpnCountry &&
+                    availableCountries.isNotEmpty()
+                val desiredCountry = if (shouldRotateCountries) {
+                    availableCountries[(tabId - 1) % availableCountries.size]
+                } else {
+                    pinnedVpnCountry
+                }
+                val binding = vpnSessionCoordinator.assignTab(
+                    tabId = tabId,
+                    requestedCountryCode = desiredCountry,
+                    proxies = snap.proxies,
+                    strategy = snap.proxySelectionStrategy,
+                    recentEndpoints = snap.openTabs.mapNotNull { it.proxyUsed }.toSet(),
+                    switchVpnCountryIfNeeded = shouldRotateCountries && vpnNow.isConnected
+                )
+                val chosenProxy = binding.proxyEndpoint ?: if (snap.autoSelectWorkingProxy) {
                     activeSelected?.takeIf { it.status == ProxyStatus.WORKING }?.displayEndpoint
                 } else {
                     activeSelected?.displayEndpoint
@@ -550,7 +751,9 @@ class QaViewModel(application: Application) : AndroidViewModel(application) {
                     isSafeSandbox = snap.safeTestMode,
                     lifecycleState = TabLifecycleState.OPENING,
                     proxyUsed = chosenProxy,
-                    openedAtMs = System.currentTimeMillis()
+                    openedAtMs = System.currentTimeMillis(),
+                    vpnCountryCode = binding.countryCode,
+                    vpnServerHost = binding.serverHostname
                 )
 
                 _uiState.update {
@@ -565,13 +768,14 @@ class QaViewModel(application: Application) : AndroidViewModel(application) {
                 appendLog(
                     LogSeverity.CYCLE,
                     "TAB #$tabId",
-                    "Opening test tab${if (chosenProxy != null) " (selected proxy: $chosenProxy)" else " (direct)"}."
+                    "Opening test tab${if (chosenProxy != null) " (proxy: $chosenProxy)" else " (direct)"} · VPN ${binding.flagEmoji} ${binding.countryCode}."
                 )
 
                 delay(300L)
                 updateActiveTabState(TabLifecycleState.LOADING)
                 delay(450L)
                 updateActiveTabState(TabLifecycleState.DWELLING)
+                maybeTriggerAutoAdTest(cycleUrl, "Console Loop Tab #$tabId")
 
                 val dwell = _uiState.value.dwellDurationSeconds
                 for (sec in dwell downTo 1) {
@@ -587,6 +791,7 @@ class QaViewModel(application: Application) : AndroidViewModel(application) {
                     delay(1000L)
                 }
 
+                vpnSessionCoordinator.releaseTab(tabId)
                 closeCurrentTab(completed = true)
                 delay(350L)
             }
@@ -627,6 +832,7 @@ class QaViewModel(application: Application) : AndroidViewModel(application) {
                 statusBannerMessage = reason
             )
         }
+        viewModelScope.launch { vpnAutomationBridge.notifyAutomationStopped("Console Loop") }
         appendLog(LogSeverity.INFO, "SESSION", reason)
     }
 
@@ -684,6 +890,10 @@ class QaViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun onWebViewError(description: String) {
+        if (VpnTunnelRouter.activeProxyRule != null && VpnTunnelRouter.isProxyOrTunnelError(description)) {
+            handleWebViewProxyError(description, _uiState.value.activeTab?.url.orEmpty())
+            return
+        }
         _uiState.update { state ->
             state.copy(
                 totalErrors = state.totalErrors + 1,
@@ -693,7 +903,41 @@ class QaViewModel(application: Application) : AndroidViewModel(application) {
         appendLog(LogSeverity.ERROR, "WEBVIEW", description)
     }
 
+    fun onAgentWebViewNetworkError(description: String, failedUrl: String = "") {
+        if (VpnTunnelRouter.activeProxyRule != null && VpnTunnelRouter.isProxyOrTunnelError(description)) {
+            handleWebViewProxyError(description, failedUrl)
+        } else if (description.isNotBlank()) {
+            appendLog(LogSeverity.WARNING, "AGENT_WEB", "$description ${if (failedUrl.isNotBlank()) "($failedUrl)" else ""}".trim())
+        }
+    }
+
+    fun handleWebViewProxyError(description: String, failedUrl: String = "") {
+        vpnManager.reportWebViewProxyError(description, failedUrl)
+        if (!VpnTunnelRouter.isWebViewFallbackDirect) {
+            VpnTunnelRouter.suspendWebViewProxyFallback()
+        }
+        val badProxyId = _uiState.value.selectedProxyId
+        _uiState.update { state ->
+            state.copy(
+                webViewReloadToken = state.webViewReloadToken + 1,
+                agentInspectToken = state.agentInspectToken + 1,
+                statusBannerMessage = "VPN active · Switched to direct recovery after proxy stall ($description)."
+            )
+        }
+        if (_uiState.value.autoFailoverOnError && badProxyId != null) {
+            autoPickWorkingProxy(excludeIds = setOf(badProxyId), reason = "PROXY_FAILOVER")
+        }
+        appendLog(
+            LogSeverity.WARNING,
+            "VPN_RECOVER",
+            "Recovered WebView from proxy stall ($description); VPN routing & automation preserved."
+        )
+    }
+
     fun onBlockedAdRequest(url: String) {
+        if (!_uiState.value.blockThirdPartyAds && !url.startsWith("Blocked unsafe")) {
+            return
+        }
         _uiState.update { state ->
             state.copy(
                 totalBlockedAdRequests = state.totalBlockedAdRequests + 1,
@@ -1166,14 +1410,26 @@ class QaViewModel(application: Application) : AndroidViewModel(application) {
         reason: String = "AUTO"
     ): ProxyEntry? {
         val snap = _uiState.value
-        val picked = ProxySelector.selectNext(
+        val vpnCountry = if (snap.autoMatchProxyToVpnCountry) effectiveVpnCountryCode(snap.vpnState) else null
+        val desiredCountry = countryOverride?.takeIf { it.isNotBlank() } ?: vpnCountry
+        var picked = ProxySelector.selectNext(
             proxies = snap.proxies,
             strategy = snap.proxySelectionStrategy,
             protocolFilter = protocolOverride,
-            countryFilter = countryOverride,
+            countryFilter = desiredCountry,
             currentProxyId = snap.selectedProxyId,
             excludeIds = excludeIds
         )
+        if (picked == null && desiredCountry != null && countryOverride == null) {
+            picked = ProxySelector.selectNext(
+                proxies = snap.proxies,
+                strategy = snap.proxySelectionStrategy,
+                protocolFilter = protocolOverride,
+                countryFilter = null,
+                currentProxyId = snap.selectedProxyId,
+                excludeIds = excludeIds
+            )
+        }
         if (picked != null) {
             val summary = "$reason · ${picked.displayEndpoint} [${picked.country}] (${picked.latencyMs ?: 0}ms)"
             _uiState.update {
@@ -1206,11 +1462,13 @@ class QaViewModel(application: Application) : AndroidViewModel(application) {
     private fun rotateProxyForTab(reason: String = "TAB_ROTATE"): ProxyEntry? {
         val snap = _uiState.value
         val usedEndpoints = snap.openTabs.mapNotNull { it.proxyUsed }.toSet()
+        val vpnCountry = if (snap.autoMatchProxyToVpnCountry) effectiveVpnCountryCode(snap.vpnState) else null
+        val desiredCountry = snap.autoProxyCountryFilter?.takeIf { it.isNotBlank() } ?: vpnCountry
         val rotated = ProxySelector.selectNextForTab(
             proxies = snap.proxies,
             strategy = snap.proxySelectionStrategy,
             protocolFilter = snap.autoProxyProtocolFilter,
-            countryFilter = snap.autoProxyCountryFilter,
+            countryFilter = desiredCountry,
             currentProxyId = snap.selectedProxyId,
             usedEndpointsInOpenTabs = usedEndpoints
         ) ?: ProxySelector.selectNextForTab(
@@ -1301,6 +1559,24 @@ class QaViewModel(application: Application) : AndroidViewModel(application) {
         }
 
         val newId = state.nextTabSequence
+        val vpnNow = state.vpnState
+        val availableCountries = vpnNow.countries
+            .map { it.countryCode }
+            .filter { !VpnCountryCatalog.isExcludedCountry(it, vpnNow.policy.excludeIndia) }
+        val pinnedVpnCountry = effectiveVpnCountryCode(vpnNow)
+        val shouldRotateCountries = vpnNow.policy.bindCountryPerTab &&
+            vpnNow.selectedCountryCode == null &&
+            !state.autoMatchProxyToVpnCountry &&
+            availableCountries.isNotEmpty()
+        val targetCountry = if (shouldRotateCountries) {
+            availableCountries[(newId - 1) % availableCountries.size]
+        } else {
+            pinnedVpnCountry
+        }
+        val tabServer = vpnNow.servers.firstOrNull {
+            targetCountry == null || it.countryCode.equals(targetCountry, ignoreCase = true)
+        } ?: vpnNow.selectedServer
+
         val newTab = QaTabRecord(
             tabId = newId,
             url = resolvedUrl,
@@ -1308,7 +1584,9 @@ class QaViewModel(application: Application) : AndroidViewModel(application) {
             lifecycleState = TabLifecycleState.OPENING,
             proxyUsed = assignedProxy?.displayEndpoint,
             openedAtMs = System.currentTimeMillis(),
-            title = if (resolvedUrl == SecurityGuards.SAFE_SANDBOX_ASSET_URL) "Safe QA Sandbox" else resolvedUrl.substringAfter("://").substringBefore("/")
+            title = if (resolvedUrl == SecurityGuards.SAFE_SANDBOX_ASSET_URL) "Safe QA Sandbox" else resolvedUrl.substringAfter("://").substringBefore("/"),
+            vpnCountryCode = targetCountry ?: tabServer?.countryCode,
+            vpnServerHost = tabServer?.hostname
         )
         _uiState.update {
             it.copy(
@@ -1319,10 +1597,20 @@ class QaViewModel(application: Application) : AndroidViewModel(application) {
                 webViewReloadToken = it.webViewReloadToken + 1
             )
         }
+        viewModelScope.launch {
+            vpnSessionCoordinator.assignTab(
+                tabId = newId,
+                requestedCountryCode = targetCountry,
+                proxies = state.proxies,
+                strategy = state.proxySelectionStrategy,
+                recentEndpoints = state.openTabs.mapNotNull { it.proxyUsed }.toSet(),
+                switchVpnCountryIfNeeded = false
+            )
+        }
         appendLog(
             LogSeverity.CYCLE,
             "TAB #$newId",
-            "Opened new browser tab${if (assignedProxy != null) " with proxy ${assignedProxy.displayEndpoint}" else " (Direct)"}."
+            "Opened new browser tab${if (assignedProxy != null) " with proxy ${assignedProxy.displayEndpoint}" else " (Direct)"}${targetCountry?.let { " · VPN $it" } ?: ""}."
         )
 
         // If user bulk-added untested proxies and none are working yet, probe them and bind best to this tab
@@ -1402,6 +1690,7 @@ class QaViewModel(application: Application) : AndroidViewModel(application) {
                 isTabGridVisible = remaining.isEmpty() || state.isTabGridVisible
             )
         }
+        viewModelScope.launch { vpnSessionCoordinator.releaseTab(tabId) }
         appendLog(LogSeverity.INFO, "TAB #$tabId", "Closed browser tab.")
     }
 
@@ -1819,13 +2108,15 @@ class QaViewModel(application: Application) : AndroidViewModel(application) {
     ) {
         val stateSnap = _uiState.value
         if (!stateSnap.isBackendLive) {
-            runOnDeviceOnlineAgent(
-                websiteUrl = websiteUrl,
-                loops = loops.coerceIn(1, 20),
-                maxSessions = maxSessions.coerceIn(1, 50),
-                dwellSeconds = dwellSeconds.coerceIn(5, 120),
-                useApprovedProxies = useApprovedProxies
-            )
+            runWithVpnGate("On-Device Agent") {
+                runOnDeviceOnlineAgent(
+                    websiteUrl = websiteUrl,
+                    loops = loops.coerceIn(1, 20),
+                    maxSessions = maxSessions.coerceIn(1, 50),
+                    dwellSeconds = dwellSeconds.coerceIn(5, 120),
+                    useApprovedProxies = useApprovedProxies
+                )
+            }
             return
         }
         val baseUrl = stateSnap.ltBackendUrl
@@ -1853,13 +2144,15 @@ class QaViewModel(application: Application) : AndroidViewModel(application) {
     fun testAgentSingleDevice(websiteUrl: String) {
         val stateSnap = _uiState.value
         if (!stateSnap.isBackendLive) {
-            runOnDeviceOnlineAgent(
-                websiteUrl = websiteUrl,
-                loops = 1,
-                maxSessions = 1,
-                dwellSeconds = 10,
-                useApprovedProxies = true
-            )
+            runWithVpnGate("On-Device Agent Single") {
+                runOnDeviceOnlineAgent(
+                    websiteUrl = websiteUrl,
+                    loops = 1,
+                    maxSessions = 1,
+                    dwellSeconds = 10,
+                    useApprovedProxies = true
+                )
+            }
             return
         }
         val baseUrl = stateSnap.ltBackendUrl
@@ -1887,14 +2180,16 @@ class QaViewModel(application: Application) : AndroidViewModel(application) {
                     appendLog(LogSeverity.INFO, "AGENT", "Paused on-device online agent.")
                 }
                 "resume" -> {
-                    onDeviceAgentPaused = false
-                    _uiState.update {
-                        it.copy(
-                            agentStatus = it.agentStatus.copy(paused = false, state = "RUNNING"),
-                            agentStatusMessage = "On-device online agent resumed."
-                        )
+                    runWithVpnGate("On-Device Agent Resume") {
+                        onDeviceAgentPaused = false
+                        _uiState.update {
+                            it.copy(
+                                agentStatus = it.agentStatus.copy(paused = false, state = "RUNNING"),
+                                agentStatusMessage = "On-device online agent resumed."
+                            )
+                        }
+                        appendLog(LogSeverity.INFO, "AGENT", "Resumed on-device online agent.")
                     }
-                    appendLog(LogSeverity.INFO, "AGENT", "Resumed on-device online agent.")
                 }
                 "emergency-stop" -> {
                     onDeviceAgentPaused = false
@@ -1909,6 +2204,7 @@ class QaViewModel(application: Application) : AndroidViewModel(application) {
                             agentStatusMessage = "Emergency stop executed."
                         )
                     }
+                    viewModelScope.launch { vpnAutomationBridge.notifyAutomationStopped("On-Device Agent") }
                     appendLog(LogSeverity.WARNING, "AGENT", "On-device online agent stopped.")
                 }
             }
@@ -1967,15 +2263,14 @@ class QaViewModel(application: Application) : AndroidViewModel(application) {
         val isAllowedFixture = activeUrl == SecurityGuards.SAFE_SANDBOX_ASSET_URL ||
             SecurityGuards.isAllowedStagingOrigin(activeUrl, stateSnap.stagingAdServerUrl)
         if (!isAllowedFixture) {
+            if (!stateSnap.blockThirdPartyAds) {
+                return
+            }
             appendLog(LogSeverity.BLOCKED, "AD_GUARD", "Blocked automated real-ad tap on $activeUrl (staging/mock fixtures only)")
             _uiState.update {
                 it.copy(
                     totalBlockedAdRequests = it.totalBlockedAdRequests + 1,
-                    agentLiveActionNote = if (stateSnap.blockThirdPartyAds) {
-                        "Ad Guard ON: blocked automated real-ad tap (staging/mock only)"
-                    } else {
-                        "WebView filter OFF, but automated taps stay staging-only ($activeUrl)"
-                    }
+                    agentLiveActionNote = "Ad Guard ON: blocked automated real-ad tap (staging/mock only)"
                 )
             }
             return
@@ -2068,7 +2363,7 @@ class QaViewModel(application: Application) : AndroidViewModel(application) {
             }
             appendLog(LogSeverity.CYCLE, "AGENT", "Started On-Device Online Agent ($totalLoops loops) on $normalizedUrl.")
 
-            val scrollStops = listOf(0, 25, 55, 85, 100, 35)
+            val scrollStops = _uiState.value.agentConfiguredScrollStops.ifEmpty { listOf(0, 25, 55, 85, 100, 35) }
             for (loopIdx in 1..totalLoops) {
                 while (onDeviceAgentPaused) {
                     delay(400L)
@@ -2123,19 +2418,55 @@ class QaViewModel(application: Application) : AndroidViewModel(application) {
                     OnDeviceOnlineAgent.inspectLiveUrl(normalizedUrl)
                 }
 
-                // Step 3: Progressive scroll & view inside the visible live WebView
+                // Step 3: Progressive scroll first, then trigger configured click targets once page settles
                 val dwellTotalMs = (dwellSeconds.coerceIn(5, 30) * 1000L)
-                val stepDelayMs = (dwellTotalMs / scrollStops.size).coerceAtLeast(700L)
-                for (pct in scrollStops) {
+                val configuredSelectors = _uiState.value.agentConfiguredClickSelectors
+                val stepDelayMs = (dwellTotalMs / scrollStops.size.coerceAtLeast(1)).coerceAtLeast(650L)
+
+                // Wait briefly so WebView finishes initial DOM paint before scrolling/clicking
+                delay(550L)
+
+                // Determine which scroll-stop index each click target should fire on (prefer non-zero/deepest stops)
+                val clickPlan: Map<Int, List<String>> = when {
+                    configuredSelectors.isEmpty() -> emptyMap()
+                    scrollStops.size <= 1 -> mapOf(0 to configuredSelectors)
+                    configuredSelectors.size == 1 -> mapOf(scrollStops.lastIndex to configuredSelectors)
+                    else -> {
+                        val map = mutableMapOf<Int, MutableList<String>>()
+                        val activeIndices = (1 until scrollStops.size).toList()
+                        configuredSelectors.forEachIndexed { selIdx, sel ->
+                            val stopIdx = activeIndices[selIdx % activeIndices.size]
+                            map.getOrPut(stopIdx) { mutableListOf() }.add(sel)
+                        }
+                        map
+                    }
+                }
+
+                for ((idx, pct) in scrollStops.withIndex()) {
                     while (onDeviceAgentPaused) delay(400L)
-                    _uiState.update {
-                        it.copy(
-                            agentBrowserScrollPct = pct,
-                            agentLiveActionNote = "Loop $loopIdx/$totalLoops · Auto-scrolling ($pct%) & inspecting ad containers"
+                    _uiState.update { s ->
+                        s.copy(
+                            agentBrowserScrollPct = pct.coerceIn(0, 100),
+                            agentLiveActionNote = "Loop $loopIdx/$totalLoops · Scroll $pct%"
                         )
                     }
                     delay(stepDelayMs)
+
+                    val clicksAtStop = clickPlan[idx].orEmpty()
+                    for (targetClick in clicksAtStop) {
+                        while (onDeviceAgentPaused) delay(400L)
+                        _uiState.update { s ->
+                            s.copy(
+                                agentPendingSelectorClick = targetClick,
+                                agentPendingClickToken = s.agentPendingClickToken + 1,
+                                agentLiveActionNote = "Loop $loopIdx/$totalLoops · Scroll $pct% · Tap '$targetClick'"
+                            )
+                        }
+                        delay(850L)
+                    }
                 }
+
+                maybeTriggerAutoAdTest(normalizedUrl, "Agent Loop #$loopIdx")
 
                 val sessionRow = AgentSessionUi(
                     id = UUID.randomUUID().toString(),
@@ -2185,6 +2516,7 @@ class QaViewModel(application: Application) : AndroidViewModel(application) {
                     agentStatusMessage = "Completed $totalLoops/$totalLoops online QA loops."
                 )
             }
+            vpnAutomationBridge.notifyAutomationStopped("On-Device Agent")
             appendLog(LogSeverity.INFO, "AGENT", "On-device online agent finished $totalLoops loops.")
         }
     }
@@ -2694,19 +3026,22 @@ class QaViewModel(application: Application) : AndroidViewModel(application) {
 
     fun startSequentialAutomation() {
         val profile = _uiState.value.activeAutomationProfile
-        multiTabQueueJob?.cancel()
-        multiTabQueueJob = null
-        viewModelScope.launch {
-            automationWebViewBridge.setInspectorEnabled(false)
-            _uiState.update {
-                it.copy(
-                    isInspectorEnabled = false,
-                    isBuilderRecording = false,
-                    multiTabQueueStatus = it.multiTabQueueStatus.copy(isRunning = false, isPaused = false)
-                )
+        runWithVpnGate("Studio Engine") {
+            multiTabQueueJob?.cancel()
+            multiTabQueueJob = null
+            viewModelScope.launch {
+                automationWebViewBridge.setInspectorEnabled(false)
+                _uiState.update {
+                    it.copy(
+                        isInspectorEnabled = false,
+                        isBuilderRecording = false,
+                        multiTabQueueStatus = it.multiTabQueueStatus.copy(isRunning = false, isPaused = false)
+                    )
+                }
+                automationRepository.saveProfile(profile)
+                automationEngine.start(profile)
+                maybeTriggerAutoAdTest(profile.targetUrl, "Studio Engine")
             }
-            automationRepository.saveProfile(profile)
-            automationEngine.start(profile)
         }
     }
 
@@ -2715,11 +3050,14 @@ class QaViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun resumeSequentialAutomation() {
-        automationEngine.resume()
+        runWithVpnGate("Studio Engine Resume") {
+            automationEngine.resume()
+        }
     }
 
     fun stopSequentialAutomation() {
         automationEngine.stop()
+        viewModelScope.launch { vpnAutomationBridge.notifyAutomationStopped("Studio Engine") }
     }
 
     fun restartSequentialAutomation() {
@@ -3176,6 +3514,12 @@ class QaViewModel(application: Application) : AndroidViewModel(application) {
             return
         }
 
+        runWithVpnGate("Multi-Tab Queue") {
+            launchMultiTabAutomationQueueInternal(queueProfiles)
+        }
+    }
+
+    private fun launchMultiTabAutomationQueueInternal(queueProfiles: List<AutomationProfile>) {
         multiTabQueueJob?.cancel()
         multiTabQueueJob = viewModelScope.launch {
             automationWebViewBridge.setInspectorEnabled(false)
@@ -3192,11 +3536,35 @@ class QaViewModel(application: Application) : AndroidViewModel(application) {
                 probeProxyBatchConcurrently(untested)
             }
 
-            // Create dedicated numbered browser tabs for each automation slot
+            // Create dedicated numbered browser tabs for each automation slot with VPN country/proxy binding
             val startSeq = _uiState.value.nextTabSequence
+            val vpnSnap = _uiState.value.vpnState
+            val countryPool = vpnSnap.countries
+                .map { it.countryCode }
+                .filter { !VpnCountryCatalog.isExcludedCountry(it, vpnSnap.policy.excludeIndia) }
+            val pinnedQueueCountry = effectiveVpnCountryCode(vpnSnap)
+            val shouldRotateQueueCountries = vpnSnap.policy.bindCountryPerTab &&
+                vpnSnap.selectedCountryCode == null &&
+                !_uiState.value.autoMatchProxyToVpnCountry &&
+                countryPool.isNotEmpty()
             val slotTabPairs = queueProfiles.mapIndexed { idx, prof ->
                 val tabId = startSeq + idx
-                val proxy = if (_uiState.value.autoSelectWorkingProxy && _uiState.value.autoRotateProxyPerTab) {
+                val slotCountry = if (shouldRotateQueueCountries) {
+                    countryPool[idx % countryPool.size]
+                } else {
+                    pinnedQueueCountry
+                }
+                val binding = vpnSessionCoordinator.assignTab(
+                    tabId = tabId,
+                    requestedCountryCode = slotCountry,
+                    proxies = _uiState.value.proxies,
+                    strategy = _uiState.value.proxySelectionStrategy,
+                    recentEndpoints = _uiState.value.openTabs.mapNotNull { it.proxyUsed }.toSet(),
+                    switchVpnCountryIfNeeded = false
+                )
+                val proxy = binding.proxyEndpoint?.let { ep ->
+                    _uiState.value.proxies.firstOrNull { it.displayEndpoint == ep }
+                } ?: if (_uiState.value.autoSelectWorkingProxy && _uiState.value.autoRotateProxyPerTab) {
                     rotateProxyForTab("QUEUE_TAB_${idx + 1}")
                 } else {
                     _uiState.value.selectedProxy
@@ -3208,7 +3576,9 @@ class QaViewModel(application: Application) : AndroidViewModel(application) {
                     lifecycleState = TabLifecycleState.OPENING,
                     proxyUsed = proxy?.displayEndpoint,
                     openedAtMs = System.currentTimeMillis(),
-                    title = "#${idx + 1} · ${prof.name}"
+                    title = "#${idx + 1} · ${prof.name}",
+                    vpnCountryCode = binding.countryCode,
+                    vpnServerHost = binding.serverHostname
                 )
                 MultiTabQueueSlotUi(
                     slotNumber = idx + 1,
@@ -3266,8 +3636,30 @@ class QaViewModel(application: Application) : AndroidViewModel(application) {
                         val tabId = slot.assignedTabId ?: continue
                         globalPass++
 
-                        // Rotate fresh proxy on subsequent cycles if enabled
-                        val cycleProxy = if (cycleNum > 1 && _uiState.value.autoSelectWorkingProxy && _uiState.value.autoRotateProxyPerTab) {
+                        // Coordinate per-tab VPN country + fresh proxy assignment on each slot pass
+                        val activeVpn = _uiState.value.vpnState
+                        val slotCountries = activeVpn.countries
+                            .map { it.countryCode }
+                            .filter { !VpnCountryCatalog.isExcludedCountry(it, activeVpn.policy.excludeIndia) }
+                        val pinnedSlotCountry = effectiveVpnCountryCode(activeVpn)
+                        val rotateSlotCountry = activeVpn.policy.bindCountryPerTab &&
+                            activeVpn.selectedCountryCode == null &&
+                            !_uiState.value.autoMatchProxyToVpnCountry &&
+                            slotCountries.isNotEmpty()
+                        val targetSlotCountry = if (rotateSlotCountry) {
+                            slotCountries[(slotIdx + cycleNum - 1) % slotCountries.size]
+                        } else {
+                            pinnedSlotCountry
+                        }
+                        val slotBinding = vpnSessionCoordinator.assignTab(
+                            tabId = tabId,
+                            requestedCountryCode = targetSlotCountry,
+                            proxies = _uiState.value.proxies,
+                            strategy = _uiState.value.proxySelectionStrategy,
+                            recentEndpoints = _uiState.value.openTabs.mapNotNull { it.proxyUsed }.toSet(),
+                            switchVpnCountryIfNeeded = rotateSlotCountry && activeVpn.isConnected
+                        )
+                        val cycleProxy = slotBinding.proxyEndpoint ?: if (cycleNum > 1 && _uiState.value.autoSelectWorkingProxy && _uiState.value.autoRotateProxyPerTab) {
                             rotateProxyForTab("QUEUE_CYCLE_${cycleNum}_TAB_$tabId")?.displayEndpoint ?: slot.assignedProxy
                         } else {
                             slot.assignedProxy
@@ -3312,6 +3704,7 @@ class QaViewModel(application: Application) : AndroidViewModel(application) {
                                 )
                             }
                         }
+                        maybeTriggerAutoAdTest(prof.targetUrl, "Multi-Tab #${slotIdx + 1}")
 
                         _uiState.update { state ->
                             val nextSlots = state.multiTabQueueStatus.slots.mapIndexed { i, item ->
@@ -3349,6 +3742,8 @@ class QaViewModel(application: Application) : AndroidViewModel(application) {
                 val wasStopped = automationEngine.isQueueStopRequested()
                 val summary = if (wasStopped) "Multi-Tab Queue stopped" else "Completed $cycleNum Multi-Tab cycle(s)"
                 automationEngine.finishQueueSession(stopped = wasStopped, summary = summary)
+                vpnSessionCoordinator.clearAll()
+                vpnAutomationBridge.notifyAutomationStopped("Multi-Tab Queue")
                 _uiState.update { state ->
                     state.copy(
                         multiTabQueueStatus = state.multiTabQueueStatus.copy(
@@ -3375,14 +3770,16 @@ class QaViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun resumeMultiTabQueue() {
-        automationEngine.resume()
-        _uiState.update {
-            it.copy(
-                multiTabQueueStatus = it.multiTabQueueStatus.copy(
-                    isPaused = false,
-                    currentActionLabel = "Resumed Multi-Tab Queue"
+        runWithVpnGate("Multi-Tab Queue Resume") {
+            automationEngine.resume()
+            _uiState.update {
+                it.copy(
+                    multiTabQueueStatus = it.multiTabQueueStatus.copy(
+                        isPaused = false,
+                        currentActionLabel = "Resumed Multi-Tab Queue"
+                    )
                 )
-            )
+            }
         }
     }
 
@@ -3398,6 +3795,10 @@ class QaViewModel(application: Application) : AndroidViewModel(application) {
                     currentActionLabel = "Multi-Tab Queue stopped"
                 )
             )
+        }
+        viewModelScope.launch {
+            vpnSessionCoordinator.clearAll()
+            vpnAutomationBridge.notifyAutomationStopped("Multi-Tab Queue")
         }
         appendLog(LogSeverity.WARNING, "MULTI_TAB", "Stopped Multi-Tab Automation Queue cleanly.")
     }
@@ -3908,6 +4309,553 @@ class QaViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
+    // ======================== VPN Manager + Interactive Console & Agent Live Builders ========================
+
+    private fun runWithVpnGate(workflowName: String, onReady: () -> Unit) {
+        viewModelScope.launch {
+            when (val prep = vpnAutomationBridge.prepareForAutomationStart(workflowName)) {
+                is VpnStartPrepResult.Ready -> {
+                    _uiState.update { it.copy(statusBannerMessage = prep.verifiedNote) }
+                    onReady()
+                }
+                is VpnStartPrepResult.NeedsPermission -> {
+                    pendingVpnStartAction = onReady
+                    _uiState.update {
+                        it.copy(statusBannerMessage = "Approve VPN permission to start $workflowName.")
+                    }
+                }
+                is VpnStartPrepResult.Failed -> {
+                    _uiState.update {
+                        it.copy(
+                            statusBannerMessage = prep.reason,
+                            agentStatusMessage = prep.reason
+                        )
+                    }
+                    appendLog(LogSeverity.ERROR, "VPN_BRIDGE", "$workflowName blocked: ${prep.reason}")
+                }
+            }
+        }
+    }
+
+    fun refreshVpnPermissionState() {
+        vpnManager.refreshPermissionState()
+    }
+
+    fun consumeVpnPermissionPrompt() {
+        vpnManager.consumePermissionPrompt()
+    }
+
+    fun onVpnPermissionResult(granted: Boolean) {
+        vpnManager.onPermissionResult(granted)
+        val pending = pendingVpnStartAction
+        pendingVpnStartAction = null
+        if (granted && pending != null) {
+            runWithVpnGate("Resumed Start", pending)
+        }
+    }
+
+    fun selectVpnProfile(profileId: String) = vpnManager.selectProfile(profileId)
+    fun selectVpnTierFilter(tier: CountryTier) = vpnManager.selectTierFilter(tier)
+    fun selectVpnCountry(countryCode: String?) = vpnManager.selectCountry(countryCode)
+    fun selectVpnServer(serverId: String) = vpnManager.selectServer(serverId)
+    fun autoSelectBestVpnServer() = vpnManager.autoSelectBestServer()
+
+    fun discoverVpnServers() {
+        viewModelScope.launch { vpnManager.discoverServers(probeLatency = true) }
+    }
+
+    fun probeVpnServerLatencies() {
+        viewModelScope.launch { vpnManager.probeServerLatencies() }
+    }
+
+    fun saveVpnProfile(profile: VpnProfile, rawSecret: String? = null) {
+        viewModelScope.launch { vpnManager.saveProfile(profile, rawSecret) }
+    }
+
+    fun importWireGuardVpnConfig(name: String, countryCode: String?, rawConf: String) {
+        viewModelScope.launch {
+            val res = vpnManager.importWireGuardConfig(name, countryCode, rawConf)
+            res.onFailure { ex ->
+                appendLog(LogSeverity.ERROR, "VPN_WG", ex.message ?: "WireGuard import failed")
+            }
+        }
+    }
+
+    fun deleteVpnProfile(profileId: String) {
+        viewModelScope.launch { vpnManager.deleteProfile(profileId) }
+    }
+
+    fun connectVpn() {
+        viewModelScope.launch { vpnManager.connect() }
+    }
+
+    fun quickConnectVpnCountry(countryCode: String?) {
+        viewModelScope.launch { vpnManager.quickTurboConnect(countryCode) }
+    }
+
+    fun disconnectVpn() {
+        viewModelScope.launch { vpnManager.disconnect("Manual disconnect from VPN Manager") }
+    }
+
+    fun reconnectVpn() {
+        viewModelScope.launch { vpnManager.reconnect() }
+    }
+
+    fun verifyVpnPublicIp() {
+        viewModelScope.launch { vpnManager.verifyPublicIp() }
+    }
+
+    fun updateVpnPolicy(transform: (AutomationVpnPolicy) -> AutomationVpnPolicy) {
+        vpnManager.updatePolicy(transform)
+    }
+
+    fun clearVpnHistory() {
+        viewModelScope.launch { vpnManager.clearHistory() }
+    }
+
+    // ---- Console (Dashboard) Live Website Scroll & Click Selector ----
+
+    fun setConsoleLiveSelectorExpanded(expanded: Boolean) {
+        _uiState.update { it.copy(consoleLiveSelectorExpanded = expanded) }
+    }
+
+    fun setConsoleScrollConfig(depthPct: Int, distancePx: Int) {
+        _uiState.update {
+            it.copy(
+                consoleScrollDepthPct = depthPct.coerceIn(0, 100),
+                consoleScrollDistancePx = distancePx.coerceIn(80, 10000)
+            )
+        }
+    }
+
+    fun setConsoleClickSelector(selector: String) {
+        _uiState.update { it.copy(consoleClickSelector = selector) }
+    }
+
+    fun loadConsoleLiveWebsite(rawUrl: String) {
+        val trimmed = rawUrl.trim()
+        val resolved = if (trimmed.equals("local://safe_qa_page.html", ignoreCase = true) ||
+            trimmed == SecurityGuards.SAFE_SANDBOX_ASSET_URL
+        ) {
+            "local://safe_qa_page.html"
+        } else {
+            val check = SecurityGuards.validateTargetUrl(trimmed)
+            if (!check.isValid || check.normalizedUrl == null) {
+                _uiState.update { it.copy(consoleLastRecordedNote = "URL blocked: ${check.errorMessage}") }
+                return
+            }
+            check.normalizedUrl
+        }
+        _uiState.update {
+            it.copy(
+                targetUrl = if (resolved == "local://safe_qa_page.html") it.targetUrl else resolved,
+                safeTestMode = resolved == "local://safe_qa_page.html",
+                consoleLiveSelectorExpanded = true,
+                consoleLiveReloadTrigger = it.consoleLiveReloadTrigger + 1,
+                consoleLastRecordedNote = "Loaded $resolved · scroll or tap any non-ad button/link to capture."
+            )
+        }
+    }
+
+    fun onConsoleLiveActionRecorded(event: RecordedActionEvent) {
+        if (event.isBlockedAd) {
+            _uiState.update {
+                it.copy(consoleLastRecordedNote = "Ad Guard blocked third-party ad click from Console selector.")
+            }
+            return
+        }
+        when (event.actionType) {
+            AutomationActionType.SCROLL_DOWN, AutomationActionType.SCROLL_UP -> {
+                val dist = event.scrollDistancePx.coerceIn(40, 10000)
+                val estPct = ((event.scrollToY.toFloat() / 1600f) * 100f).toInt().coerceIn(5, 100)
+                _uiState.update {
+                    it.copy(
+                        consoleScrollDistancePx = dist,
+                        consoleScrollDepthPct = estPct,
+                        consoleLastRecordedNote = "Captured scroll ${event.actionType.label} ${dist}px (target Y=${event.scrollToY}px, ~$estPct%)"
+                    )
+                }
+            }
+            AutomationActionType.CLICK_ELEMENT -> {
+                val chosen = event.selectorValue.ifBlank { event.elementText }.trim()
+                _uiState.update {
+                    it.copy(
+                        consoleClickSelector = chosen,
+                        consoleLastRecordedNote = "Captured tap selector: '$chosen' (${event.elementText.take(28)})"
+                    )
+                }
+            }
+            else -> Unit
+        }
+    }
+
+    fun applyConsoleScrollClickAndRun() {
+        val snap = _uiState.value
+        val target = if (snap.safeTestMode) "local://safe_qa_page.html" else snap.targetUrl
+        val steps = mutableListOf(
+            AutomationStep(
+                actionType = AutomationActionType.OPEN_PAGE,
+                label = "Open $target",
+                url = target,
+                timeoutSeconds = 15,
+                waitUntilLoaded = true,
+                delayMs = 800L
+            ),
+            AutomationStep(
+                actionType = AutomationActionType.SCROLL_DOWN,
+                label = "Scroll ↓ ${snap.consoleScrollDistancePx}px (${snap.consoleScrollDepthPct}%)",
+                scrollDistancePx = snap.consoleScrollDistancePx,
+                scrollSpeedMs = 500,
+                delayMs = 800L
+            )
+        )
+        if (snap.consoleClickSelector.isNotBlank()) {
+            val sel = snap.consoleClickSelector.trim()
+            val selType = when {
+                sel.startsWith("//") || sel.startsWith("(//") -> SelectorType.XPATH
+                sel.startsWith("#") || sel.contains(".") || sel.contains(">") -> SelectorType.CSS
+                else -> SelectorType.CSS
+            }
+            steps.add(
+                AutomationStep(
+                    actionType = AutomationActionType.CLICK_ELEMENT,
+                    label = "Tap ${sel.take(24)}",
+                    selectorType = selType,
+                    selectorValue = sel,
+                    timeoutSeconds = 10,
+                    delayMs = 900L
+                )
+            )
+        }
+        val currentProf = snap.activeAutomationProfile
+        val updatedProf = currentProf.copy(
+            targetUrl = target,
+            steps = steps,
+            updatedAtMs = System.currentTimeMillis()
+        )
+        _uiState.update {
+            it.copy(
+                activeAutomationProfile = updatedProf,
+                consoleLastRecordedNote = "Synced ${steps.size} step(s) to Studio & starting run."
+            )
+        }
+        startSequentialAutomation()
+    }
+
+    // ---- Agent Live Website Scroll & Click Selector ----
+
+    fun setAgentLiveSelectorExpanded(expanded: Boolean) {
+        _uiState.update { it.copy(agentLiveSelectorExpanded = expanded) }
+    }
+
+    fun updateAgentScrollStops(stops: List<Int>, scrollPx: Int) {
+        val cleanStops = stops.map { it.coerceIn(0, 100) }.ifEmpty { listOf(0, 50, 100) }
+        _uiState.update {
+            it.copy(
+                agentConfiguredScrollStops = cleanStops,
+                agentConfiguredScrollPx = scrollPx.coerceIn(80, 10000),
+                agentRecordedStepsSummary = "Scroll stops: ${cleanStops.joinToString("→") { p -> "$p%" }} (${scrollPx}px) · ${it.agentConfiguredClickSelectors.size} click target(s)"
+            )
+        }
+    }
+
+    fun addAgentClickSelector(selector: String) {
+        val clean = selector.trim()
+        if (clean.isBlank()) return
+        _uiState.update {
+            val next = (it.agentConfiguredClickSelectors + clean).distinct().take(10)
+            it.copy(
+                agentConfiguredClickSelectors = next,
+                agentRecordedStepsSummary = "Scroll: ${it.agentConfiguredScrollStops.joinToString("→") { p -> "$p%" }} · Clicks: ${next.joinToString(", ")}"
+            )
+        }
+    }
+
+    fun removeAgentClickSelector(selector: String) {
+        _uiState.update {
+            val next = it.agentConfiguredClickSelectors.filterNot { item -> item == selector }
+            it.copy(
+                agentConfiguredClickSelectors = next,
+                agentRecordedStepsSummary = "Scroll: ${it.agentConfiguredScrollStops.joinToString("→") { p -> "$p%" }} · Clicks: ${next.size}"
+            )
+        }
+    }
+
+    fun testAgentClickSelector(selector: String) {
+        val clean = selector.trim()
+        if (clean.isBlank()) return
+        _uiState.update {
+            it.copy(
+                agentPendingSelectorClick = clean,
+                agentPendingClickToken = it.agentPendingClickToken + 1,
+                agentLiveActionNote = "Testing tap '$clean'..."
+            )
+        }
+    }
+
+    fun onAgentLiveActionRecorded(event: RecordedActionEvent) {
+        if (event.isBlockedAd && _uiState.value.blockThirdPartyAds) {
+            _uiState.update {
+                it.copy(agentRecordedStepsSummary = "Ad Guard blocked third-party ad element from Agent tap list.")
+            }
+            return
+        }
+        when (event.actionType) {
+            AutomationActionType.SCROLL_DOWN, AutomationActionType.SCROLL_UP -> {
+                val estPct = ((event.scrollToY.toFloat() / 1600f) * 100f).toInt().coerceIn(5, 100)
+                _uiState.update {
+                    val nextStops = listOf(0, (estPct / 2).coerceAtLeast(15), estPct).distinct()
+                    it.copy(
+                        agentConfiguredScrollStops = nextStops,
+                        agentConfiguredScrollPx = event.scrollDistancePx.coerceIn(80, 10000),
+                        agentRecordedStepsSummary = "Scroll set: ${nextStops.joinToString("→") { p -> "$p%" }} (${event.scrollDistancePx}px)"
+                    )
+                }
+            }
+            AutomationActionType.CLICK_ELEMENT -> {
+                val sel = event.selectorValue.ifBlank { event.elementText }.trim()
+                if (sel.isNotBlank()) addAgentClickSelector(sel)
+            }
+            else -> Unit
+        }
+    }
+
+    // ======================== VPN Proxy Country Sync & Website Ad Testing Automation ========================
+
+    private fun isAnyAutomationRunning(): Boolean {
+        val s = _uiState.value
+        return s.sessionState == SessionState.RUNNING ||
+            s.automationEngineStatus.runState == EngineRunState.RUNNING ||
+            s.automationEngineStatus.runState == EngineRunState.COOLDOWN ||
+            s.multiTabQueueStatus.isRunning ||
+            s.agentStatus.state == "RUNNING"
+    }
+
+    private fun effectiveVpnCountryCode(vpn: VpnState): String? {
+        val raw = vpn.selectedCountryCode
+            ?: vpn.publicIpInfo?.countryCode
+            ?: vpn.selectedServer?.countryCode
+        val normalized = ProxySelector.normalizeCountryCode(raw)
+        if (normalized.isNullOrBlank()) return null
+        return normalized.takeUnless { VpnCountryCatalog.isExcludedCountry(it, vpn.policy.excludeIndia) }
+    }
+
+    private fun syncProxyWithVpnCountry(rawCountryCode: String) {
+        val cc = ProxySelector.normalizeCountryCode(rawCountryCode) ?: return
+        viewModelScope.launch {
+            vpnSyncMutex.withLock {
+                _uiState.update { it.copy(autoProxyCountryFilter = cc) }
+                settingsStore.saveAutoProxyCountry(cc)
+                val pool = _uiState.value.proxies
+                if (pool.isEmpty()) {
+                    _uiState.update {
+                        it.copy(autoSelectSummary = "VPN $cc · No saved proxies (Direct / Add $cc proxies)")
+                    }
+                    return@withLock
+                }
+
+                // Probe untested proxies from this country first so a working country-matched proxy wins
+                val untestedSameCountry = pool
+                    .filter { it.status == ProxyStatus.UNTESTED && ProxySelector.normalizeCountryCode(it.country) == cc }
+                    .take(12)
+                if (untestedSameCountry.isNotEmpty()) {
+                    probeProxyBatchConcurrently(untestedSameCountry)
+                }
+
+                var matched = ProxySelector.selectNext(
+                    proxies = _uiState.value.proxies,
+                    strategy = _uiState.value.proxySelectionStrategy,
+                    protocolFilter = _uiState.value.autoProxyProtocolFilter,
+                    countryFilter = cc,
+                    currentProxyId = null
+                )
+                if (matched == null) {
+                    val retrySameCountry = _uiState.value.proxies
+                        .filter { it.status == ProxyStatus.FAILED && ProxySelector.normalizeCountryCode(it.country) == cc }
+                        .take(8)
+                    if (retrySameCountry.isNotEmpty()) {
+                        probeProxyBatchConcurrently(retrySameCountry)
+                        matched = ProxySelector.selectNext(
+                            proxies = _uiState.value.proxies,
+                            strategy = _uiState.value.proxySelectionStrategy,
+                            protocolFilter = _uiState.value.autoProxyProtocolFilter,
+                            countryFilter = cc,
+                            currentProxyId = null
+                        )
+                    }
+                }
+
+                if (matched != null) {
+                    val summary = "VPN $cc -> ${matched.displayEndpoint} [${matched.country}] (${matched.latencyMs ?: 0}ms)"
+                    _uiState.update { s ->
+                        val activeId = s.selectedOpenTabId
+                        s.copy(
+                            selectedProxyId = matched.id,
+                            autoSelectSummary = summary,
+                            openTabs = if (activeId != null) {
+                                s.openTabs.map { t -> if (t.tabId == activeId) t.copy(proxyUsed = matched.displayEndpoint) else t }
+                            } else s.openTabs,
+                            agentStatus = s.agentStatus.copy(currentProxy = matched.displayEndpoint)
+                        )
+                    }
+                    proxyRepository.markUsed(matched.id)
+                    appendLog(LogSeverity.PROXY, "VPN_SYNC", "Matched proxy to VPN $cc -> ${matched.displayEndpoint}")
+                } else {
+                    _uiState.update { s ->
+                        s.copy(autoSelectSummary = "VPN $cc active · No working $cc proxy (using VPN direct)")
+                    }
+                    appendLog(LogSeverity.INFO, "VPN_SYNC", "No working $cc proxy in pool; keeping direct VPN $cc routing.")
+                }
+            }
+        }
+    }
+
+    fun setAutoAdTestEnabled(enabled: Boolean) {
+        _uiState.update {
+            it.copy(
+                autoAdTestEnabled = enabled,
+                adTestStatusMessage = if (enabled) {
+                    "Auto Ad Test ON — runs automatically across Agent, Console, Studio & Queue."
+                } else {
+                    "Auto Ad Test OFF — tap Test Ads manually on any tab."
+                }
+            )
+        }
+        viewModelScope.launch { settingsStore.saveAutoAdTestEnabled(enabled) }
+        appendLog(
+            LogSeverity.INFO,
+            "AD_QA",
+            if (enabled) "Auto Ad Test enabled globally across automation tabs." else "Auto Ad Test disabled."
+        )
+    }
+
+    fun setAdTestViewport(viewport: AdTestViewport) {
+        _uiState.update { it.copy(adTestViewport = viewport) }
+        viewModelScope.launch { settingsStore.saveAdTestViewport(viewport.name) }
+        appendLog(LogSeverity.INFO, "AD_QA", "Ad testing viewport switched to ${viewport.label}.")
+    }
+
+    fun updateAdTestUrl(url: String) {
+        _uiState.update { it.copy(adTestUrl = url) }
+    }
+
+    fun clearAdTestHistory() {
+        _uiState.update {
+            it.copy(
+                adTestHistory = emptyList(),
+                adTestStatusMessage = "Cleared ad testing history."
+            )
+        }
+    }
+
+    fun scanWebsiteAds(urlOverride: String? = null) {
+        adTestingJob?.cancel()
+        adTestingJob = viewModelScope.launch {
+            runAdTestingInternal(urlOverride = urlOverride, runTestAds = false, triggeredBy = "Manual Scan")
+        }
+    }
+
+    fun testDetectedAds(urlOverride: String? = null) {
+        adTestingJob?.cancel()
+        adTestingJob = viewModelScope.launch {
+            runAdTestingInternal(urlOverride = urlOverride, runTestAds = true, triggeredBy = "Test Ads")
+        }
+    }
+
+    private fun maybeTriggerAutoAdTest(pageUrl: String, sourceLabel: String) {
+        val snap = _uiState.value
+        if (!snap.autoAdTestEnabled || snap.isScanningAds || snap.isTestingAds) return
+        viewModelScope.launch {
+            runAdTestingInternal(urlOverride = pageUrl, runTestAds = true, triggeredBy = "Auto ($sourceLabel)")
+        }
+    }
+
+    private suspend fun runAdTestingInternal(
+        urlOverride: String?,
+        runTestAds: Boolean,
+        triggeredBy: String
+    ) {
+        val snap = _uiState.value
+        val candidateRaw = (urlOverride ?: snap.adTestUrl).trim().ifBlank {
+            if (snap.safeTestMode) "local://safe_qa_page.html" else snap.targetUrl
+        }
+        val normalizedUrl = if (candidateRaw.equals("local://safe_qa_page.html", ignoreCase = true) ||
+            candidateRaw == SecurityGuards.SAFE_SANDBOX_ASSET_URL
+        ) {
+            SecurityGuards.SAFE_SANDBOX_ASSET_URL
+        } else {
+            val check = SecurityGuards.validateTargetUrl(candidateRaw)
+            if (!check.isValid || check.normalizedUrl == null) {
+                val err = check.errorMessage ?: "Enter a valid website URL for ad testing."
+                _uiState.update { it.copy(adTestStatusMessage = err) }
+                appendLog(LogSeverity.WARNING, "AD_QA", err)
+                return
+            }
+            check.normalizedUrl
+        }
+
+        _uiState.update {
+            it.copy(
+                adTestUrl = if (normalizedUrl == SecurityGuards.SAFE_SANDBOX_ASSET_URL) "local://safe_qa_page.html" else normalizedUrl,
+                isScanningAds = !runTestAds,
+                isTestingAds = runTestAds,
+                adTestStatusMessage = "$triggeredBy: ${if (runTestAds) "testing ads" else "scanning ads"} (${snap.adTestViewport.label})..."
+            )
+        }
+
+        var report: AdTestReportUi? = null
+        val useBackendPlaywright = snap.isBackendLive &&
+            normalizedUrl.startsWith("http") &&
+            snap.adTestAuthorizedOwner
+
+        if (useBackendPlaywright) {
+            val apiResult = if (runTestAds) {
+                adTestingApiClient.testAds(
+                    baseUrl = snap.ltBackendUrl,
+                    targetUrl = normalizedUrl,
+                    viewport = snap.adTestViewport,
+                    proxyId = null,
+                    authorizedOwner = snap.adTestAuthorizedOwner
+                )
+            } else {
+                adTestingApiClient.scanWebsite(
+                    baseUrl = snap.ltBackendUrl,
+                    targetUrl = normalizedUrl,
+                    viewport = snap.adTestViewport,
+                    proxyId = null,
+                    authorizedOwner = snap.adTestAuthorizedOwner
+                )
+            }
+            report = apiResult.getOrNull()
+        }
+
+        if (report == null) {
+            report = onDeviceAdTester.scanAndOptionallyTest(
+                targetUrl = normalizedUrl,
+                viewport = snap.adTestViewport,
+                runTestAds = runTestAds,
+                stagingOrigin = snap.stagingAdServerUrl,
+                onLog = { msg -> appendLog(LogSeverity.INFO, "AD_QA", msg) }
+            )
+        }
+
+        val finalReport = report
+        _uiState.update { cur ->
+            cur.copy(
+                isScanningAds = false,
+                isTestingAds = false,
+                latestAdTestReport = finalReport,
+                adTestHistory = (listOf(finalReport) + cur.adTestHistory).take(25),
+                adTestStatusMessage = "$triggeredBy [${finalReport.viewport.label}]: ${finalReport.passedCount} Passed · ${finalReport.failedCount} Failed · ${finalReport.pendingCount} Pending"
+            )
+        }
+        appendLog(
+            if (finalReport.failedCount > 0) LogSeverity.WARNING else LogSeverity.CYCLE,
+            "AD_QA",
+            "${finalReport.mode} (${finalReport.viewport.label}) $normalizedUrl -> P:${finalReport.passedCount} F:${finalReport.failedCount} Q:${finalReport.pendingCount}"
+        )
+    }
+
     private fun appendLog(severity: LogSeverity, tag: String, message: String) {
         val entry = createLog(severity, tag, SecurityGuards.maskProxyCredentials(message))
         _uiState.update { state ->
@@ -3926,8 +4874,10 @@ class QaViewModel(application: Application) : AndroidViewModel(application) {
         onDeviceAgentJob?.cancel()
         agentCommandJob?.cancel()
         aiCommandJob?.cancel()
+        adTestingJob?.cancel()
         cloudWorkflowPollJob?.cancel()
         aiEventsWebSocket?.close(1000, "ViewModel cleared")
         automationEngine.stop()
+        vpnManager.release()
     }
 }

@@ -210,3 +210,51 @@ export interface SessionSnapshot {
   logs: LogEvent[];
 }
 
+export type AdViewportMode = "desktop" | "mobile";
+export type AdTestStatus = "PENDING" | "PASSED" | "FAILED";
+
+export interface DetectedAdItem {
+  id: string;
+  slot_id: string;
+  title: string;
+  image_url: string;
+  destination_url: string;
+  clickable_selector: string;
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+  is_visible: boolean;
+  is_clickable: boolean;
+  is_sandbox_or_mock: boolean;
+  is_third_party_ad_network: boolean;
+  image_loaded: boolean;
+  screenshot_file: string | null;
+  screenshot_url: string | null;
+  thumbnail_data_url?: string | null;
+  status: AdTestStatus;
+  http_status?: number | null;
+  resolved_url?: string | null;
+  safety_mode: string;
+  notes: string;
+}
+
+export interface AdTestReport {
+  run_id: string;
+  url: string;
+  viewport: AdViewportMode;
+  mode: string;
+  authorized_owner: boolean;
+  page_title: string;
+  full_screenshot_file: string | null;
+  full_screenshot_url: string | null;
+  total_detected: number;
+  passed_count: number;
+  failed_count: number;
+  pending_count: number;
+  ai_summary: string;
+  items: DetectedAdItem[];
+  created_at: string;
+}
+
+

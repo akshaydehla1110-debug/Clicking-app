@@ -75,7 +75,35 @@ android {
 secrets {
   propertiesFileName = ".env"
   defaultPropertiesFileName = ".env.example"
-  ignoreList.add("FIREBASE_APPCHECK_DEBUG_TOKEN")
+  ignoreList.addAll(
+    listOf(
+      "FIREBASE_APPCHECK_DEBUG_TOKEN",
+      "AGENT_DEFAULT_MAX_RETRIES",
+      "AGENT_DEFAULT_MAX_SESSIONS",
+      "AI_MAX_RETRIES",
+      "AI_PROVIDER",
+      "AI_REQUEST_TIMEOUT_SECONDS",
+      "AUTHORIZED_PROXY_FEED_BEARER_TOKEN",
+      "AUTHORIZED_PROXY_FEED_URL",
+      "AUTHORIZED_PROXY_LIST",
+      "BACKEND_HOST",
+      "BACKEND_PORT",
+      "CORS_ORIGINS",
+      "DEFAULT_DWELL_SECONDS",
+      "DEFAULT_SAFE_TEST_MODE",
+      "GEMINI_API_KEY",
+      "GEMINI_BASE_URL",
+      "GEMINI_MODEL",
+      "HEADLESS_BROWSER",
+      "LT_ACCESS_KEY",
+      "LT_REGION",
+      "LT_USERNAME",
+      "PROXYDB_API_KEY",
+      "PROXYDB_BASE_URL",
+      "PROXY_CREDENTIAL_KEY",
+      "PROXY_DB_PATH"
+    )
+  )
 }
 
 googleServices { missingGoogleServicesStrategy = MissingGoogleServicesStrategy.WARN }
@@ -105,6 +133,7 @@ dependencies {
   // implementation(libs.androidx.navigation.compose)
   implementation(libs.androidx.room.ktx)
   implementation(libs.androidx.room.runtime)
+  implementation(libs.androidx.webkit)
   // implementation(libs.coil.compose)
   // implementation(libs.converter.moshi)
   // implementation(libs.firebase.ai)

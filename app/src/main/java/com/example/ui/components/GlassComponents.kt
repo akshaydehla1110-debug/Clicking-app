@@ -176,20 +176,25 @@ fun GlassCard(
     content: @Composable BoxScope.() -> Unit
 ) {
     val rimBrush = Brush.linearGradient(
-        colors = listOf(GlassRimTop, GlassRimCyan, GlassRimBottom)
+        colors = listOf(
+            GlassRimTop,
+            if (tintColor != Color.Transparent) tintColor.copy(alpha = 0.50f) else GlassRimCyan,
+            GlassRimBottom
+        )
     )
     val fillBrush = Brush.verticalGradient(
         colors = listOf(
-            GlassWhiteTop.copy(alpha = 0.18f),
-            GlassWhiteBottom.copy(alpha = 0.06f)
+            GlassWhiteTop.copy(alpha = 0.22f),
+            GlassWhiteBottom.copy(alpha = 0.07f)
         )
     )
     Surface(
         modifier = modifier,
         shape = shape,
-        color = Color(0x880B1324),
+        color = Color(0x940B1324),
         border = BorderStroke(1.dp, rimBrush),
-        tonalElevation = 0.dp
+        tonalElevation = 0.dp,
+        shadowElevation = 10.dp
     ) {
         Box(
             modifier = Modifier
@@ -198,8 +203,8 @@ fun GlassCard(
                     if (tintColor != Color.Transparent) {
                         Modifier.background(
                             Brush.radialGradient(
-                                colors = listOf(tintColor.copy(alpha = 0.22f), Color.Transparent),
-                                radius = 520f
+                                colors = listOf(tintColor.copy(alpha = 0.24f), Color.Transparent),
+                                radius = 560f
                             )
                         )
                     } else {
@@ -208,6 +213,44 @@ fun GlassCard(
                 ),
             content = content
         )
+    }
+}
+
+@Composable
+fun GlassPillBadge(
+    text: String,
+    accentColor: Color,
+    modifier: Modifier = Modifier,
+    leadingDot: Boolean = false
+) {
+    Surface(
+        modifier = modifier,
+        shape = RoundedCornerShape(999.dp),
+        color = accentColor.copy(alpha = 0.18f),
+        border = BorderStroke(1.dp, accentColor.copy(alpha = 0.42f))
+    ) {
+        Row(
+            modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(5.dp)
+        ) {
+            if (leadingDot) {
+                Box(
+                    modifier = Modifier
+                        .size(7.dp)
+                        .clip(CircleShape)
+                        .background(accentColor)
+                )
+            }
+            Text(
+                text = text,
+                style = MaterialTheme.typography.labelSmall,
+                color = accentColor,
+                fontWeight = FontWeight.Bold,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis
+            )
+        }
     }
 }
 
@@ -227,35 +270,35 @@ fun LiquidGlassBottomBar(
         modifier = modifier
             .fillMaxWidth()
             .navigationBarsPadding()
-            .padding(horizontal = 14.dp, vertical = 10.dp),
+            .padding(horizontal = 10.dp, vertical = 10.dp),
         contentAlignment = Alignment.Center
     ) {
         Surface(
             modifier = Modifier
                 .fillMaxWidth()
-                .widthIn(max = 520.dp),
+                .widthIn(max = 560.dp),
             shape = RoundedCornerShape(999.dp),
-            color = Color(0xB30A1324),
+            color = Color(0xBD0A1324),
             border = BorderStroke(
                 width = 1.dp,
                 brush = Brush.linearGradient(
                     colors = listOf(
-                        Color(0x80FFFFFF),
-                        Color(0x455CE1FF),
-                        Color(0x26FFFFFF)
+                        Color(0x88FFFFFF),
+                        Color(0x4D5CE1FF),
+                        Color(0x28FFFFFF)
                     )
                 )
             ),
-            shadowElevation = 18.dp
+            shadowElevation = 20.dp
         ) {
             Row(
                 modifier = Modifier
                     .background(
                         Brush.verticalGradient(
-                            colors = listOf(Color(0x29FFFFFF), Color(0x08FFFFFF))
+                            colors = listOf(Color(0x2EFFFFFF), Color(0x0AFFFFFF))
                         )
                     )
-                    .padding(horizontal = 6.dp, vertical = 5.dp),
+                    .padding(horizontal = 5.dp, vertical = 5.dp),
                 horizontalArrangement = Arrangement.SpaceEvenly,
                 verticalAlignment = Alignment.CenterVertically
             ) {
@@ -267,7 +310,7 @@ fun LiquidGlassBottomBar(
                         label = "nav_scale"
                     )
                     val pillColor by animateColorAsState(
-                        targetValue = if (selected) Color(0x385CE1FF) else Color.Transparent,
+                        targetValue = if (selected) Color(0x3D5CE1FF) else Color.Transparent,
                         animationSpec = spring(stiffness = Spring.StiffnessMediumLow),
                         label = "nav_pill"
                     )
@@ -276,6 +319,11 @@ fun LiquidGlassBottomBar(
                         animationSpec = spring(stiffness = Spring.StiffnessMediumLow),
                         label = "nav_fg"
                     )
+
+                    val compactLabel = when {
+                        dest == AppDestination.VPN && destinations.size >= 6 -> "VPN"
+                        else -> dest.label
+                    }
 
                     val interaction = remember { MutableInteractionSource() }
                     Box(
@@ -289,7 +337,7 @@ fun LiquidGlassBottomBar(
                                 if (selected) {
                                     Modifier.background(
                                         Brush.verticalGradient(
-                                            colors = listOf(Color(0x33FFFFFF), Color.Transparent)
+                                            colors = listOf(Color(0x36FFFFFF), Color.Transparent)
                                         )
                                     )
                                 } else {
@@ -313,7 +361,7 @@ fun LiquidGlassBottomBar(
                                     imageVector = iconFor(dest, selected),
                                     contentDescription = dest.label,
                                     tint = contentColor,
-                                    modifier = Modifier.size(21.dp)
+                                    modifier = Modifier.size(20.dp)
                                 )
                                 if (selected && dest == AppDestination.AGENT) {
                                     Box(
@@ -327,9 +375,9 @@ fun LiquidGlassBottomBar(
                             }
                             Spacer(modifier = Modifier.height(2.dp))
                             Text(
-                                text = dest.label,
+                                text = compactLabel,
                                 color = contentColor,
-                                fontSize = 10.sp,
+                                fontSize = if (destinations.size >= 6) 9.sp else 10.sp,
                                 fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium,
                                 maxLines = 1,
                                 overflow = TextOverflow.Ellipsis

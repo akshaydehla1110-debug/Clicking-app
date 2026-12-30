@@ -9,8 +9,6 @@ from urllib.parse import urlparse
 
 from playwright.async_api import async_playwright
 
-from .automation import BLOCKED_AD_DOMAINS
-
 DEVICE_PROFILE_MAP = {
     "android": ("Pixel 7", "412x915"),
     "ios": ("iPhone 14", "390x844"),
@@ -20,6 +18,8 @@ DEVICE_PROFILE_MAP = {
 
 SCREENSHOTS_DIR = Path(__file__).resolve().parent.parent / "screenshots"
 SCREENSHOTS_DIR.mkdir(parents=True, exist_ok=True)
+
+from .automation import BLOCKED_AD_DOMAINS  # noqa: E402
 
 
 def is_third_party_ad_domain(url: str) -> bool:

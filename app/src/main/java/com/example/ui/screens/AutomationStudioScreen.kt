@@ -75,6 +75,7 @@ import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
+import com.example.model.AdTestViewport
 import com.example.model.AutomationActionType
 import com.example.model.AutomationProfile
 import com.example.model.AutomationStep
@@ -85,6 +86,7 @@ import com.example.model.RecordedActionEvent
 import com.example.model.RepeatMode
 import com.example.model.SelectorType
 import com.example.ui.components.ActionEditorDialog
+import com.example.ui.components.AutoAdTestStrip
 import com.example.ui.components.AutomationStepCard
 import com.example.ui.components.BuilderLiveRecorderCard
 import com.example.ui.components.ClickConfirmationDialog
@@ -178,6 +180,11 @@ fun AutomationStudioScreen(
     onResumeMultiTabQueue: () -> Unit = {},
     onStopMultiTabQueue: () -> Unit = {},
     onBlockedAdRequest: (String) -> Unit = {},
+    onWebViewProxyError: (String, String) -> Unit = { _, _ -> },
+    onToggleAutoAdTest: (Boolean) -> Unit = {},
+    onScanWebsiteAds: (String?) -> Unit = {},
+    onTestWebsiteAds: (String?) -> Unit = {},
+    onSelectAdTestViewport: (AdTestViewport) -> Unit = {},
     modifier: Modifier = Modifier
 ) {
     val context = LocalContext.current
@@ -524,6 +531,16 @@ fun AutomationStudioScreen(
                                     }
                                 }
 
+                                AutoAdTestStrip(
+                                    state = state,
+                                    activePageUrl = profile.targetUrl.ifBlank { state.targetUrl },
+                                    tagPrefix = "studio",
+                                    onToggleAutoAdTest = onToggleAutoAdTest,
+                                    onTestAdsNow = onTestWebsiteAds,
+                                    onScanAdsNow = onScanWebsiteAds,
+                                    onSelectViewport = onSelectAdTestViewport
+                                )
+
                                 // Live Status & Telemetry Matrix
                                 Surface(
                                     shape = RoundedCornerShape(12.dp),
@@ -735,6 +752,7 @@ fun AutomationStudioScreen(
                             onInsertWaitStep = onInsertBuilderWait,
                             onClearSteps = onClearBuilderSteps,
                             onBlockedAd = onBlockedAdRequest,
+                            onWebViewError = onWebViewProxyError,
                             onReloadPreview = onReloadBuilderWebView,
                             onReplayLoopNow = {
                                 selectedTab = 0

@@ -10,6 +10,7 @@ This directory contains the complete **React + TypeScript + Python FastAPI + Pla
 - **Automatic Session Assignment:** Ranks working proxies by highest success rate then lowest latency, optionally filtered by protocol and country.
 - **LambdaTest Ad Testing Mode (Real Android Chrome):** Uses official LambdaTest REST & W3C WebDriver APIs (`LT_USERNAME`, `LT_ACCESS_KEY`, `LT_REGION` in backend `.env` only). Runs ~40s progressive-scroll ad audits per device, rotates eligible free Android devices within account quotas, hard-disables screenshots/video, and saves reports in SQLite.
 - **Staging Ad QA & Fraud Detection Lab:** Device emulation profiles (`Pixel 7`, `iPhone 14`, `iPad (gen 7)`, `Desktop Chrome`), isolated contexts, allowlisted staging server exemption, non-billable `TEST` vs. isolated `PRODUCTION` ledgers, synthetic bot-detection confusion matrix, screenshots, and CSV reports.
+- **AI Website Ad Testing Automation (Playwright):** Scans authorized URLs across Desktop (`1440x900`) and Mobile (`Pixel 7`), captures full-page and per-ad PNG screenshots, extracts position, image, title, destination URL, and clickable selector, runs **Test Ads** inside isolated contexts (sandbox clicks for test units; non-destructive broken-link verification with zero spoofed clicks on live ads), and stores `PASSED`/`FAILED`/`PENDING` reports and testing history in SQLite.
 
 ## Safety & Compliance Boundaries
 
@@ -101,4 +102,24 @@ AGENT_DEFAULT_MAX_RETRIES=2
 - Start with **Test 1 Free Device** (`POST /api/agent/test-single-device`) to verify free-plan LambdaTest device allocation, Chrome launch (ad blocker disabled for inspection, screenshots & video hard-disabled), progressive scrolling, responsive/link/tab/ad inspection, and guaranteed device release.
 - Proxy credentials added in the **Approved Proxy Health Pool** are encrypted at rest with Fernet (`PROXY_CREDENTIAL_KEY`) and never returned in API responses or logs.
 - Run `python3 -m unittest tests/test_autonomous_agent.py -v` after installing `requirements.txt`.
+
+### 5. Build & Download Android APKs (Debug & Release)
+
+- **Pre-built Debug APK in Repo:** `tabpulse-debug.apk` at project root (also output at `app/build/outputs/apk/debug/app-debug.apk`).
+- **One-click Web Download:** When running the FastAPI + Vite fullstack app, click **Download DEBUG APK** in the dashboard header or fetch `/api/apk/download?variant=debug`.
+- **Build Debug APK:**
+
+```bash
+./gradlew :app:assembleDebug
+```
+
+- **Build Signed Release APK:** Create an upload keystore (`my-upload-key.jks` with alias `upload`) or pass `KEYSTORE_PATH`, `STORE_PASSWORD`, and `KEY_PASSWORD`:
+
+```bash
+keytool -genkey -v -keystore my-upload-key.jks -keyalg RSA -keysize 2048 -validity 10000 -alias upload
+KEYSTORE_PATH=./my-upload-key.jks STORE_PASSWORD="<store_pass>" KEY_PASSWORD="<key_pass>" ./gradlew :app:assembleRelease
+```
+
+Release output will be generated at `app/build/outputs/apk/release/app-release.apk`.
+
 

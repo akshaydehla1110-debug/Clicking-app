@@ -28,7 +28,19 @@ data class StoredSettings(
     val backendUrl: String = "http://10.0.2.2:8000",
     val agentAllowStagingTap: Boolean = false,
     val multiTabQueueIdsRaw: String = "",
-    val multiTabQueueLoop: Boolean = true
+    val multiTabQueueLoop: Boolean = true,
+    val activeVpnProfileId: String = "",
+    val vpnRequireBeforeStart: Boolean = false,
+    val vpnVerifyPublicIp: Boolean = true,
+    val vpnPauseOnDrop: Boolean = true,
+    val vpnAutoReconnect: Boolean = true,
+    val vpnMaxRetries: Int = 3,
+    val vpnStopBehavior: String = "KEEP_CONNECTED",
+    val vpnBindCountryPerTab: Boolean = true,
+    val vpnExcludeIndia: Boolean = true,
+    val autoMatchProxyToVpnCountry: Boolean = true,
+    val autoAdTestEnabled: Boolean = false,
+    val adTestViewport: String = "MOBILE"
 )
 
 class SettingsStore(private val context: Context) {
@@ -51,6 +63,18 @@ class SettingsStore(private val context: Context) {
         val AGENT_STAGING_TAP = booleanPreferencesKey("agent_staging_tap")
         val MULTI_TAB_QUEUE_IDS = stringPreferencesKey("multi_tab_queue_ids")
         val MULTI_TAB_QUEUE_LOOP = booleanPreferencesKey("multi_tab_queue_loop")
+        val ACTIVE_VPN_PROFILE_ID = stringPreferencesKey("active_vpn_profile_id")
+        val VPN_REQUIRE_BEFORE_START = booleanPreferencesKey("vpn_require_before_start")
+        val VPN_VERIFY_PUBLIC_IP = booleanPreferencesKey("vpn_verify_public_ip")
+        val VPN_PAUSE_ON_DROP = booleanPreferencesKey("vpn_pause_on_drop")
+        val VPN_AUTO_RECONNECT = booleanPreferencesKey("vpn_auto_reconnect")
+        val VPN_MAX_RETRIES = intPreferencesKey("vpn_max_retries")
+        val VPN_STOP_BEHAVIOR = stringPreferencesKey("vpn_stop_behavior")
+        val VPN_BIND_COUNTRY_PER_TAB = booleanPreferencesKey("vpn_bind_country_per_tab")
+        val VPN_EXCLUDE_INDIA = booleanPreferencesKey("vpn_exclude_india")
+        val AUTO_MATCH_PROXY_TO_VPN = booleanPreferencesKey("auto_match_proxy_to_vpn")
+        val AUTO_AD_TEST_ENABLED = booleanPreferencesKey("auto_ad_test_enabled")
+        val AD_TEST_VIEWPORT = stringPreferencesKey("ad_test_viewport")
     }
 
     val settingsFlow: Flow<StoredSettings> = context.dataStore.data.map { prefs ->
@@ -71,7 +95,19 @@ class SettingsStore(private val context: Context) {
             backendUrl = prefs[Keys.BACKEND_URL] ?: "http://10.0.2.2:8000",
             agentAllowStagingTap = prefs[Keys.AGENT_STAGING_TAP] ?: false,
             multiTabQueueIdsRaw = prefs[Keys.MULTI_TAB_QUEUE_IDS] ?: "",
-            multiTabQueueLoop = prefs[Keys.MULTI_TAB_QUEUE_LOOP] ?: true
+            multiTabQueueLoop = prefs[Keys.MULTI_TAB_QUEUE_LOOP] ?: true,
+            activeVpnProfileId = prefs[Keys.ACTIVE_VPN_PROFILE_ID] ?: "",
+            vpnRequireBeforeStart = prefs[Keys.VPN_REQUIRE_BEFORE_START] ?: false,
+            vpnVerifyPublicIp = prefs[Keys.VPN_VERIFY_PUBLIC_IP] ?: true,
+            vpnPauseOnDrop = prefs[Keys.VPN_PAUSE_ON_DROP] ?: true,
+            vpnAutoReconnect = prefs[Keys.VPN_AUTO_RECONNECT] ?: true,
+            vpnMaxRetries = (prefs[Keys.VPN_MAX_RETRIES] ?: 3).coerceIn(1, 10),
+            vpnStopBehavior = prefs[Keys.VPN_STOP_BEHAVIOR] ?: "KEEP_CONNECTED",
+            vpnBindCountryPerTab = prefs[Keys.VPN_BIND_COUNTRY_PER_TAB] ?: true,
+            vpnExcludeIndia = prefs[Keys.VPN_EXCLUDE_INDIA] ?: true,
+            autoMatchProxyToVpnCountry = prefs[Keys.AUTO_MATCH_PROXY_TO_VPN] ?: true,
+            autoAdTestEnabled = prefs[Keys.AUTO_AD_TEST_ENABLED] ?: false,
+            adTestViewport = prefs[Keys.AD_TEST_VIEWPORT] ?: "MOBILE"
         )
     }
 
@@ -115,6 +151,18 @@ class SettingsStore(private val context: Context) {
         context.dataStore.edit { it[Keys.AUTO_FAILOVER] = enabled }
     }
 
+    suspend fun saveAutoMatchProxyToVpn(enabled: Boolean) {
+        context.dataStore.edit { it[Keys.AUTO_MATCH_PROXY_TO_VPN] = enabled }
+    }
+
+    suspend fun saveAutoAdTestEnabled(enabled: Boolean) {
+        context.dataStore.edit { it[Keys.AUTO_AD_TEST_ENABLED] = enabled }
+    }
+
+    suspend fun saveAdTestViewport(viewport: String) {
+        context.dataStore.edit { it[Keys.AD_TEST_VIEWPORT] = viewport }
+    }
+
     suspend fun saveDarkTheme(enabled: Boolean) {
         context.dataStore.edit { it[Keys.DARK_THEME] = enabled }
     }
@@ -139,6 +187,32 @@ class SettingsStore(private val context: Context) {
         context.dataStore.edit {
             it[Keys.MULTI_TAB_QUEUE_IDS] = idsSerialized
             it[Keys.MULTI_TAB_QUEUE_LOOP] = loopContinuously
+        }
+    }
+
+    suspend fun saveActiveVpnProfileId(profileId: String) {
+        context.dataStore.edit { it[Keys.ACTIVE_VPN_PROFILE_ID] = profileId }
+    }
+
+    suspend fun saveVpnPolicy(
+        requireBeforeStart: Boolean,
+        verifyPublicIp: Boolean,
+        pauseOnDrop: Boolean,
+        autoReconnect: Boolean,
+        maxRetries: Int,
+        stopBehavior: String,
+        bindCountryPerTab: Boolean,
+        excludeIndia: Boolean = true
+    ) {
+        context.dataStore.edit {
+            it[Keys.VPN_REQUIRE_BEFORE_START] = requireBeforeStart
+            it[Keys.VPN_VERIFY_PUBLIC_IP] = verifyPublicIp
+            it[Keys.VPN_PAUSE_ON_DROP] = pauseOnDrop
+            it[Keys.VPN_AUTO_RECONNECT] = autoReconnect
+            it[Keys.VPN_MAX_RETRIES] = maxRetries.coerceIn(1, 10)
+            it[Keys.VPN_STOP_BEHAVIOR] = stopBehavior
+            it[Keys.VPN_BIND_COUNTRY_PER_TAB] = bindCountryPerTab
+            it[Keys.VPN_EXCLUDE_INDIA] = excludeIndia
         }
     }
 }

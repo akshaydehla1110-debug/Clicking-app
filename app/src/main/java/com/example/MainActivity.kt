@@ -1,10 +1,17 @@
 package com.example
 
+import android.Manifest
+import android.app.Activity
+import android.content.pm.PackageManager
+import android.net.VpnService
+import android.os.Build
 import android.os.Bundle
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.BackHandler
+import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.activity.viewModels
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
@@ -23,6 +30,7 @@ import androidx.compose.material.icons.outlined.Science
 import androidx.compose.material.icons.outlined.Settings
 import androidx.compose.material.icons.outlined.Tab
 import androidx.compose.material.icons.outlined.Tune
+import androidx.compose.material.icons.outlined.VpnLock
 import androidx.compose.material.icons.rounded.Article
 import androidx.compose.material.icons.rounded.AutoAwesome
 import androidx.compose.material.icons.rounded.Dashboard
@@ -31,6 +39,7 @@ import androidx.compose.material.icons.rounded.Science
 import androidx.compose.material.icons.rounded.Settings
 import androidx.compose.material.icons.rounded.Tab
 import androidx.compose.material.icons.rounded.Tune
+import androidx.compose.material.icons.rounded.VpnLock
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.NavigationRail
@@ -39,6 +48,7 @@ import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.saveable.rememberSaveable
@@ -47,8 +57,10 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.unit.dp
+import androidx.core.content.ContextCompat
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
@@ -64,6 +76,7 @@ import com.example.ui.screens.FraudLabScreen
 import com.example.ui.screens.LogsScreen
 import com.example.ui.screens.ProxiesScreen
 import com.example.ui.screens.SetupDocsScreen
+import com.example.ui.screens.VpnManagerScreen
 import com.example.ui.theme.TabPulseTheme
 import com.example.viewmodel.QaViewModel
 
@@ -88,6 +101,7 @@ private fun destinationIcon(dest: AppDestination, selected: Boolean): ImageVecto
     AppDestination.AUTOMATION -> if (selected) Icons.Rounded.Tune else Icons.Outlined.Tune
     AppDestination.BROWSER -> if (selected) Icons.Rounded.Tab else Icons.Outlined.Tab
     AppDestination.AGENT -> if (selected) Icons.Rounded.AutoAwesome else Icons.Outlined.AutoAwesome
+    AppDestination.VPN -> if (selected) Icons.Rounded.VpnLock else Icons.Outlined.VpnLock
     AppDestination.PROXIES -> if (selected) Icons.Rounded.Public else Icons.Outlined.Public
     AppDestination.LAB -> if (selected) Icons.Rounded.Science else Icons.Outlined.Science
     AppDestination.LOGS -> if (selected) Icons.Rounded.Article else Icons.Outlined.Article
@@ -99,6 +113,7 @@ private val PRIMARY_NAV_DESTINATIONS = listOf(
     AppDestination.AUTOMATION,
     AppDestination.BROWSER,
     AppDestination.AGENT,
+    AppDestination.VPN,
     AppDestination.PROXIES
 )
 
@@ -107,10 +122,45 @@ fun TabPulseApp(viewModel: QaViewModel) {
     val state by viewModel.uiState.collectAsStateWithLifecycle()
     var currentDestination by rememberSaveable { mutableStateOf(AppDestination.DASHBOARD) }
     val lifecycleOwner = LocalLifecycleOwner.current
+    val context = LocalContext.current
+
+    val notificationPermissionLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.RequestPermission()
+    ) { /* Foreground VPN works regardless; notification shows if granted */ }
+
+    val vpnPermissionLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.StartActivityForResult()
+    ) { result ->
+        val granted = result.resultCode == Activity.RESULT_OK
+        viewModel.onVpnPermissionResult(granted)
+        if (granted && Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            val notifGranted = ContextCompat.checkSelfPermission(
+                context,
+                Manifest.permission.POST_NOTIFICATIONS
+            ) == PackageManager.PERMISSION_GRANTED
+            if (!notifGranted) {
+                notificationPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+            }
+        }
+    }
+
+    LaunchedEffect(state.vpnState.pendingVpnPermissionRequest) {
+        if (state.vpnState.pendingVpnPermissionRequest) {
+            viewModel.consumeVpnPermissionPrompt()
+            val prepareIntent = runCatching { VpnService.prepare(context) }.getOrNull()
+            if (prepareIntent == null) {
+                viewModel.onVpnPermissionResult(true)
+            } else {
+                vpnPermissionLauncher.launch(prepareIntent)
+            }
+        }
+    }
 
     DisposableEffect(lifecycleOwner) {
         val observer = LifecycleEventObserver { _, event ->
-            if (event == Lifecycle.Event.ON_STOP) {
+            if (event == Lifecycle.Event.ON_RESUME) {
+                viewModel.refreshVpnPermissionState()
+            } else if (event == Lifecycle.Event.ON_STOP) {
                 viewModel.onAppBackgroundPause()
             }
         }
@@ -223,7 +273,22 @@ private fun AppScreenContent(
             onOpenAgent = { onNavigate(AppDestination.AGENT) },
             onOpenStudio = { onNavigate(AppDestination.AUTOMATION) },
             onOpenLab = { onNavigate(AppDestination.LAB) },
+            onOpenVpn = { onNavigate(AppDestination.VPN) },
             onAutoAssignDevice = { viewModel.autoAssignNextCloudDeviceForActiveProfile(excludeCurrent = true) },
+            onToggleConsoleLiveSelector = viewModel::setConsoleLiveSelectorExpanded,
+            onLoadConsoleLiveWebsite = viewModel::loadConsoleLiveWebsite,
+            onSetConsoleScrollConfig = viewModel::setConsoleScrollConfig,
+            onSetConsoleClickSelector = viewModel::setConsoleClickSelector,
+            onConsoleLiveActionRecorded = viewModel::onConsoleLiveActionRecorded,
+            onApplyConsoleScrollClickAndRun = viewModel::applyConsoleScrollClickAndRun,
+            onBlockedAdRequest = viewModel::onBlockedAdRequest,
+            onWebViewProxyError = viewModel::handleWebViewProxyError,
+            onToggleAutoAdTest = viewModel::setAutoAdTestEnabled,
+            onScanWebsiteAds = viewModel::scanWebsiteAds,
+            onTestWebsiteAds = viewModel::testDetectedAds,
+            onSelectAdTestViewport = viewModel::setAdTestViewport,
+            onAdTestUrlChange = viewModel::updateAdTestUrl,
+            onClearAdTestHistory = viewModel::clearAdTestHistory,
             modifier = modifier
         )
 
@@ -277,6 +342,11 @@ private fun AppScreenContent(
             onResumeMultiTabQueue = viewModel::resumeMultiTabQueue,
             onStopMultiTabQueue = viewModel::stopMultiTabQueue,
             onBlockedAdRequest = viewModel::onBlockedAdRequest,
+            onWebViewProxyError = viewModel::handleWebViewProxyError,
+            onToggleAutoAdTest = viewModel::setAutoAdTestEnabled,
+            onScanWebsiteAds = viewModel::scanWebsiteAds,
+            onTestWebsiteAds = viewModel::testDetectedAds,
+            onSelectAdTestViewport = viewModel::setAdTestViewport,
             modifier = modifier
         )
 
@@ -294,6 +364,10 @@ private fun AppScreenContent(
             onPauseMultiTabQueue = viewModel::pauseMultiTabQueue,
             onResumeMultiTabQueue = viewModel::resumeMultiTabQueue,
             onStopMultiTabQueue = viewModel::stopMultiTabQueue,
+            onToggleAutoAdTest = viewModel::setAutoAdTestEnabled,
+            onTestWebsiteAds = viewModel::testDetectedAds,
+            onScanWebsiteAds = viewModel::scanWebsiteAds,
+            onSelectAdTestViewport = viewModel::setAdTestViewport,
             modifier = modifier
         )
 
@@ -329,6 +403,43 @@ private fun AppScreenContent(
             onResumeAiTask = viewModel::resumeAiTask,
             onClearAiMemory = viewModel::clearAiMemory,
             onControlAiBrowser = viewModel::controlAiBrowser,
+            onToggleAgentLiveSelector = viewModel::setAgentLiveSelectorExpanded,
+            onUpdateAgentScrollStops = viewModel::updateAgentScrollStops,
+            onAddAgentClickSelector = viewModel::addAgentClickSelector,
+            onRemoveAgentClickSelector = viewModel::removeAgentClickSelector,
+            onAgentLiveActionRecorded = viewModel::onAgentLiveActionRecorded,
+            onTestClickSelector = viewModel::testAgentClickSelector,
+            onOpenVpn = { onNavigate(AppDestination.VPN) },
+            onAgentWebViewError = viewModel::onAgentWebViewNetworkError,
+            onToggleAutoAdTest = viewModel::setAutoAdTestEnabled,
+            onScanWebsiteAds = viewModel::scanWebsiteAds,
+            onTestWebsiteAds = viewModel::testDetectedAds,
+            onSelectAdTestViewport = viewModel::setAdTestViewport,
+            onAdTestUrlChange = viewModel::updateAdTestUrl,
+            onClearAdTestHistory = viewModel::clearAdTestHistory,
+            modifier = modifier
+        )
+
+        AppDestination.VPN -> VpnManagerScreen(
+            state = state,
+            onConnect = viewModel::connectVpn,
+            onDisconnect = viewModel::disconnectVpn,
+            onReconnect = viewModel::reconnectVpn,
+            onVerifyIp = viewModel::verifyVpnPublicIp,
+            onDiscoverServers = viewModel::discoverVpnServers,
+            onProbeLatencies = viewModel::probeVpnServerLatencies,
+            onSelectProfile = viewModel::selectVpnProfile,
+            onSelectTierFilter = viewModel::selectVpnTierFilter,
+            onSelectCountry = viewModel::selectVpnCountry,
+            onSelectServer = viewModel::selectVpnServer,
+            onAutoBestServer = viewModel::autoSelectBestVpnServer,
+            onSaveProfile = viewModel::saveVpnProfile,
+            onImportWireGuard = viewModel::importWireGuardVpnConfig,
+            onDeleteProfile = viewModel::deleteVpnProfile,
+            onUpdatePolicy = viewModel::updateVpnPolicy,
+            onClearHistory = viewModel::clearVpnHistory,
+            onQuickConnectCountry = viewModel::quickConnectVpnCountry,
+            onToggleAutoMatchProxyToVpn = viewModel::setAutoMatchProxyToVpnCountry,
             modifier = modifier
         )
 
@@ -354,6 +465,12 @@ private fun AppScreenContent(
             onAgentAction = viewModel::sendAgentAction,
             onToggleAdGuard = viewModel::setBlockThirdPartyAds,
             onToggleStagingTap = viewModel::setAgentStagingTapEnabled,
+            onToggleAutoAdTest = viewModel::setAutoAdTestEnabled,
+            onScanWebsiteAds = viewModel::scanWebsiteAds,
+            onTestWebsiteAds = viewModel::testDetectedAds,
+            onSelectAdTestViewport = viewModel::setAdTestViewport,
+            onAdTestUrlChange = viewModel::updateAdTestUrl,
+            onClearAdTestHistory = viewModel::clearAdTestHistory,
             modifier = modifier
         )
 
@@ -379,6 +496,7 @@ private fun AppScreenContent(
             onToggleAutoRotatePerTab = viewModel::setAutoRotateProxyPerTab,
             onSelectStrategy = viewModel::setProxySelectionStrategy,
             onToggleAutoFailover = viewModel::setAutoFailoverOnError,
+            onToggleAutoMatchVpn = viewModel::setAutoMatchProxyToVpnCountry,
             modifier = modifier
         )
 

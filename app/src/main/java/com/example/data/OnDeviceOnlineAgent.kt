@@ -14,7 +14,7 @@ import java.util.concurrent.TimeUnit
  */
 object OnDeviceOnlineAgent {
 
-    private val client: OkHttpClient by lazy {
+    private val directClient: OkHttpClient by lazy {
         OkHttpClient.Builder()
             .connectTimeout(8, TimeUnit.SECONDS)
             .readTimeout(12, TimeUnit.SECONDS)
@@ -53,68 +53,23 @@ object OnDeviceOnlineAgent {
 
         val target = validation.normalizedUrl
         val startNanos = System.nanoTime()
+        val hasActiveRelay = com.example.vpn.VpnTunnelRouter.activeJavaProxy != null &&
+            !com.example.vpn.VpnTunnelRouter.isWebViewFallbackDirect
+        val primaryClient = if (hasActiveRelay) {
+            com.example.vpn.VpnTunnelRouter.buildOkHttpClient(useActiveTunnel = true, timeoutSeconds = 8L)
+        } else {
+            directClient
+        }
+
         try {
-            val req = Request.Builder()
-                .url(target)
-                .header("User-Agent", "TabPulseQA-OnlineAgent/1.0")
-                .header("Accept", "text/html,application/xhtml+xml;q=0.9,*/*;q=0.8")
-                .build()
-
-            client.newCall(req).execute().use { resp ->
-                val html = resp.body?.string()?.take(200_000).orEmpty()
-                val sections = Regex("""<(section|article|main|header|footer|nav)\b""", RegexOption.IGNORE_CASE)
-                    .findAll(html)
-                    .count()
-                    .coerceAtLeast(if (html.isNotBlank()) 1 else 0)
-
-                val adRegex = Regex(
-                    """(adsbygoogle|googletag|ad[-_]?slot|ad[-_]?container|data-ad[-_]?client|data-ad[-_]?slot)""",
-                    RegexOption.IGNORE_CASE
-                )
-                val adPlacements = adRegex.findAll(html).count()
-
-                // Verify up to 4 outbound/same-site HTTP(S) links using HEAD requests
-                val hrefRegex = Regex("""href\s*=\s*["'](https?://[^"'#\s]+)["']""", RegexOption.IGNORE_CASE)
-                val candidateLinks = hrefRegex.findAll(html)
-                    .map { it.groupValues[1] }
-                    .distinct()
-                    .filter { link ->
-                        SecurityGuards.validateTargetUrl(link).isValid &&
-                            !SecurityGuards.isBlockedAdRequest(link)
-                    }
-                    .take(4)
-                    .toList()
-
-                var broken = 0
-                for (link in candidateLinks) {
-                    val linkOk = runCatching {
-                        val headReq = Request.Builder()
-                            .url(link)
-                            .head()
-                            .header("User-Agent", "TabPulseQA-OnlineAgent/1.0")
-                            .build()
-                        client.newCall(headReq).execute().use { it.code < 400 }
-                    }.getOrDefault(false)
-                    if (!linkOk) broken++
+            return@withContext executeInspection(primaryClient, target, startNanos)
+        } catch (primaryEx: Exception) {
+            if (hasActiveRelay) {
+                // Retry transparently over direct client so Agent continues running even if a public relay stalls
+                runCatching {
+                    return@withContext executeInspection(directClient, target, startNanos)
                 }
-
-                val durationSec = ((System.nanoTime() - startNanos) / 1_000_000_000.0)
-                val roundedSec = Math.round(durationSec * 10.0) / 10.0
-                val jsErrs = if (resp.code >= 400) 1 else 0
-                val ok = resp.code in 200..399
-
-                InspectionOutcome(
-                    ok = ok,
-                    statusCode = resp.code,
-                    durationSeconds = roundedSec.coerceAtLeast(0.1),
-                    sectionsInspected = sections,
-                    brokenLinks = broken,
-                    adPlacements = adPlacements,
-                    jsErrors = jsErrs,
-                    summary = "HTTP ${resp.code} · ${sections} sections · ${adPlacements} ad slots · ${broken} broken links"
-                )
             }
-        } catch (e: Exception) {
             val durationSec = ((System.nanoTime() - startNanos) / 1_000_000_000.0)
             val roundedSec = Math.round(durationSec * 10.0) / 10.0
             InspectionOutcome(
@@ -125,7 +80,73 @@ object OnDeviceOnlineAgent {
                 brokenLinks = 1,
                 adPlacements = 0,
                 jsErrors = 1,
-                summary = SecurityGuards.maskProxyCredentials(e.message?.take(80) ?: "Network error")
+                summary = SecurityGuards.maskProxyCredentials(primaryEx.message?.take(80) ?: "Network error")
+            )
+        }
+    }
+
+    private fun executeInspection(
+        httpClient: OkHttpClient,
+        target: String,
+        startNanos: Long
+    ): InspectionOutcome {
+        val req = Request.Builder()
+            .url(target)
+            .header("User-Agent", "TabPulseQA-OnlineAgent/1.0")
+            .header("Accept", "text/html,application/xhtml+xml;q=0.9,*/*;q=0.8")
+            .build()
+
+        return httpClient.newCall(req).execute().use { resp ->
+            val html = resp.body?.string()?.take(200_000).orEmpty()
+            val sections = Regex("""<(section|article|main|header|footer|nav)\b""", RegexOption.IGNORE_CASE)
+                .findAll(html)
+                .count()
+                .coerceAtLeast(if (html.isNotBlank()) 1 else 0)
+
+            val adRegex = Regex(
+                """(adsbygoogle|googletag|ad[-_]?slot|ad[-_]?container|data-ad[-_]?client|data-ad[-_]?slot)""",
+                RegexOption.IGNORE_CASE
+            )
+            val adPlacements = adRegex.findAll(html).count()
+
+            val hrefRegex = Regex("""href\s*=\s*["'](https?://[^"'#\s]+)["']""", RegexOption.IGNORE_CASE)
+            val candidateLinks = hrefRegex.findAll(html)
+                .map { it.groupValues[1] }
+                .distinct()
+                .filter { link ->
+                    SecurityGuards.validateTargetUrl(link).isValid &&
+                        !SecurityGuards.isBlockedAdRequest(link)
+                }
+                .take(4)
+                .toList()
+
+            var broken = 0
+            for (link in candidateLinks) {
+                val linkOk = runCatching {
+                    val headReq = Request.Builder()
+                        .url(link)
+                        .head()
+                        .header("User-Agent", "TabPulseQA-OnlineAgent/1.0")
+                        .build()
+                    httpClient.newCall(headReq).execute().use { it.code < 400 }
+                }.getOrDefault(false)
+                if (!linkOk) broken++
+            }
+
+            val durationSec = ((System.nanoTime() - startNanos) / 1_000_000_000.0)
+            val roundedSec = Math.round(durationSec * 10.0) / 10.0
+            val jsErrs = if (resp.code >= 400) 1 else 0
+            val ok = resp.code in 200..399
+
+            InspectionOutcome(
+                ok = ok,
+                statusCode = resp.code,
+                durationSeconds = roundedSec.coerceAtLeast(0.1),
+                sectionsInspected = sections,
+                brokenLinks = broken,
+                adPlacements = adPlacements,
+                jsErrors = jsErrs,
+                summary = "HTTP ${resp.code} · $sections sections · $adPlacements ad slots · $broken broken links"
             )
         }
     }

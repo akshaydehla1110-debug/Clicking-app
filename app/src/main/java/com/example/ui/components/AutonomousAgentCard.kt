@@ -14,6 +14,7 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.rounded.AdsClick
 import androidx.compose.material.icons.rounded.AutoAwesome
 import androidx.compose.material.icons.rounded.Pause
 import androidx.compose.material.icons.rounded.PlayArrow
@@ -42,6 +43,17 @@ import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.example.model.QaUiState
+import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.material.icons.rounded.Add
+import androidx.compose.material.icons.rounded.Close
+import androidx.compose.material.icons.rounded.TouchApp
+import androidx.compose.material3.FilterChip
+import androidx.compose.material3.IconButton
+import androidx.compose.material3.minimumInteractiveComponentSize
+import com.example.model.RecordedActionEvent
+import com.example.ui.theme.AmberWarning
+import com.example.ui.theme.CyanPrimary
 import com.example.ui.theme.CyanContainer
 import com.example.ui.theme.CyanOnContainer
 import com.example.ui.theme.EmeraldContainer
@@ -50,6 +62,7 @@ import com.example.ui.theme.JetBrainsMonoFontFamily
 import com.example.ui.theme.RoseContainer
 import com.example.ui.theme.RoseError
 import com.example.ui.theme.RoseOnContainer
+import com.example.ui.theme.VioletInfo
 
 @Composable
 fun AutonomousAgentCard(
@@ -61,6 +74,15 @@ fun AutonomousAgentCard(
     onAction: (String) -> Unit,
     onToggleStagingTap: (Boolean) -> Unit = {},
     onToggleBlockThirdPartyAds: (Boolean) -> Unit = {},
+    onToggleLiveSelector: (Boolean) -> Unit = {},
+    onUpdateScrollStops: (List<Int>, Int) -> Unit = { _, _ -> },
+    onAddClickSelector: (String) -> Unit = {},
+    onRemoveClickSelector: (String) -> Unit = {},
+    onLiveActionRecorded: (RecordedActionEvent) -> Unit = {},
+    onBlockedAdRequest: (String) -> Unit = {},
+    onTestClickSelector: (String) -> Unit = {},
+    onSyncBrowserUrl: (String) -> Unit = {},
+    onWebViewError: (String, String) -> Unit = { _, _ -> },
     modifier: Modifier = Modifier
 ) {
     val st = state.agentStatus
@@ -73,11 +95,11 @@ fun AutonomousAgentCard(
     var parallelInput by rememberSaveable { mutableStateOf("1") }
     var useApprovedProxies by rememberSaveable { mutableStateOf(true) }
 
-    Surface(
+    var draftSelector by rememberSaveable { mutableStateOf("") }
+
+    GlassCard(
         modifier = modifier.fillMaxWidth(),
-        shape = MaterialTheme.shapes.medium,
-        color = MaterialTheme.colorScheme.surface,
-        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline)
+        tintColor = CyanPrimary
     ) {
         Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
             Row(
@@ -278,6 +300,212 @@ fun AutonomousAgentCard(
                     onCheckedChange = onToggleStagingTap,
                     modifier = Modifier.testTag("agent_staging_tap_switch")
                 )
+            }
+
+            // Simple Live Scroll & Click Setup
+            Surface(
+                modifier = Modifier.fillMaxWidth(),
+                shape = RoundedCornerShape(16.dp),
+                color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.38f),
+                border = BorderStroke(1.dp, CyanPrimary.copy(alpha = 0.32f))
+            ) {
+                Column(
+                    modifier = Modifier.padding(12.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                text = "Scroll & Click Setup (Simple)",
+                                style = MaterialTheme.typography.labelLarge,
+                                fontWeight = FontWeight.Bold
+                            )
+                            Text(
+                                text = state.agentRecordedStepsSummary ?: "Scroll: ${state.agentConfiguredScrollStops.joinToString("→") { "$it%" }} · ${state.agentConfiguredClickSelectors.size} click target(s)",
+                                style = MaterialTheme.typography.labelSmall.copy(fontFamily = JetBrainsMonoFontFamily),
+                                color = CyanPrimary,
+                                maxLines = 2,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                        }
+                        Spacer(modifier = Modifier.width(8.dp))
+                        FilledTonalButton(
+                            onClick = { onToggleLiveSelector(!state.agentLiveSelectorExpanded) },
+                            modifier = Modifier
+                                .height(48.dp)
+                                .testTag("agent_toggle_live_selector_button"),
+                            shape = RoundedCornerShape(12.dp)
+                        ) {
+                            Icon(Icons.Rounded.TouchApp, contentDescription = null, modifier = Modifier.size(16.dp))
+                            Spacer(modifier = Modifier.width(4.dp))
+                            Text(if (state.agentLiveSelectorExpanded) "Hide Live" else "Pick Live")
+                        }
+                    }
+
+                    // 1. Simple Scroll Pattern Pills
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .horizontalScroll(rememberScrollState()),
+                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        listOf(
+                            "No Scroll" to listOf(0),
+                            "Quick 50%" to listOf(0, 50),
+                            "Deep 75%" to listOf(0, 40, 75),
+                            "Full 0→95%" to listOf(0, 35, 70, 95)
+                        ).forEach { (presetLabel, stops) ->
+                            FilterChip(
+                                selected = state.agentConfiguredScrollStops == stops,
+                                onClick = { onUpdateScrollStops(stops, state.agentConfiguredScrollPx) },
+                                label = { Text(presetLabel) },
+                                modifier = Modifier.height(48.dp)
+                            )
+                        }
+                    }
+
+                    // 2. Click Target Chips (tap any chip to test click immediately; × to remove)
+                    if (state.agentConfiguredClickSelectors.isNotEmpty()) {
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .horizontalScroll(rememberScrollState()),
+                            horizontalArrangement = Arrangement.spacedBy(6.dp)
+                        ) {
+                            state.agentConfiguredClickSelectors.forEach { sel ->
+                                Surface(
+                                    onClick = { onTestClickSelector(sel) },
+                                    shape = RoundedCornerShape(999.dp),
+                                    color = VioletInfo.copy(alpha = 0.20f),
+                                    border = BorderStroke(1.dp, VioletInfo.copy(alpha = 0.45f)),
+                                    modifier = Modifier.height(48.dp)
+                                ) {
+                                    Row(
+                                        modifier = Modifier.padding(start = 12.dp, end = 2.dp),
+                                        verticalAlignment = Alignment.CenterVertically
+                                    ) {
+                                        Text(
+                                            text = sel.take(28),
+                                            style = MaterialTheme.typography.labelSmall.copy(fontFamily = JetBrainsMonoFontFamily),
+                                            color = MaterialTheme.colorScheme.onSurface,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis
+                                        )
+                                        IconButton(
+                                            onClick = { onRemoveClickSelector(sel) },
+                                            modifier = Modifier.minimumInteractiveComponentSize()
+                                        ) {
+                                            Icon(
+                                                Icons.Rounded.Close,
+                                                contentDescription = "Remove click target $sel",
+                                                modifier = Modifier.size(16.dp)
+                                            )
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        OutlinedTextField(
+                            value = draftSelector,
+                            onValueChange = { draftSelector = it },
+                            label = { Text("Click Target (Button Text or CSS)") },
+                            placeholder = { Text("e.g. Unlock, a, #inspect-1") },
+                            singleLine = true,
+                            textStyle = MaterialTheme.typography.bodySmall.copy(fontFamily = JetBrainsMonoFontFamily),
+                            modifier = Modifier
+                                .weight(1f)
+                                .testTag("agent_custom_selector_input")
+                        )
+                        FilledTonalButton(
+                            onClick = {
+                                if (draftSelector.isNotBlank()) {
+                                    onAddClickSelector(draftSelector)
+                                    draftSelector = ""
+                                }
+                            },
+                            enabled = draftSelector.isNotBlank(),
+                            modifier = Modifier
+                                .height(48.dp)
+                                .testTag("agent_add_selector_button"),
+                            shape = RoundedCornerShape(12.dp)
+                        ) {
+                            Icon(Icons.Rounded.Add, contentDescription = "Add click selector", modifier = Modifier.size(16.dp))
+                            Spacer(modifier = Modifier.width(4.dp))
+                            Text("Add")
+                        }
+                        val quickTestTarget = draftSelector.trim().ifBlank {
+                            state.agentConfiguredClickSelectors.lastOrNull().orEmpty()
+                        }
+                        OutlinedButton(
+                            onClick = {
+                                if (quickTestTarget.isNotBlank()) {
+                                    if (draftSelector.isNotBlank()) {
+                                        onAddClickSelector(draftSelector)
+                                    }
+                                    onTestClickSelector(quickTestTarget)
+                                }
+                            },
+                            enabled = quickTestTarget.isNotBlank(),
+                            modifier = Modifier
+                                .height(48.dp)
+                                .testTag("agent_test_click_now_button"),
+                            shape = RoundedCornerShape(12.dp)
+                        ) {
+                            Icon(Icons.Rounded.AdsClick, contentDescription = "Test click on live browser", modifier = Modifier.size(16.dp))
+                        }
+                    }
+
+                    if (state.agentLiveSelectorExpanded) {
+                        InlineLiveScrollClickSelector(
+                            title = "Agent Live Website Selector",
+                            initialUrl = urlInput,
+                            scrollDepthPct = state.agentConfiguredScrollStops.lastOrNull() ?: 65,
+                            scrollDistancePx = state.agentConfiguredScrollPx,
+                            clickSelector = state.agentConfiguredClickSelectors.lastOrNull() ?: "",
+                            lastNote = state.agentRecordedStepsSummary,
+                            blockThirdPartyAds = state.blockThirdPartyAds,
+                            stagingOrigin = state.stagingAdServerUrl,
+                            reloadTrigger = 0,
+                            onLoadUrl = { newUrl ->
+                                urlInput = newUrl
+                                onSyncBrowserUrl(newUrl)
+                            },
+                            onScrollConfigChange = { pct, px ->
+                                val nextStops = if (pct <= 0) listOf(0) else listOf(0, (pct / 2).coerceAtLeast(15), pct)
+                                onUpdateScrollStops(nextStops, px)
+                            },
+                            onClickSelectorChange = { sel ->
+                                if (sel.isNotBlank()) onAddClickSelector(sel)
+                            },
+                            onActionRecorded = onLiveActionRecorded,
+                            onBlockedAd = onBlockedAdRequest,
+                            onWebViewError = onWebViewError,
+                            onApplyAndRun = {
+                                onStart(
+                                    urlInput.trim(),
+                                    (loopsInput.toIntOrNull() ?: 2).coerceIn(1, 20),
+                                    (maxSessionsInput.toIntOrNull() ?: 5).coerceIn(1, 50),
+                                    (dwellInput.toIntOrNull() ?: 35).coerceIn(10, 120),
+                                    (parallelInput.toIntOrNull() ?: 1).coerceIn(1, 5),
+                                    useApprovedProxies
+                                )
+                            },
+                            runButtonLabel = "Save & Start Agent Loop",
+                            tagPrefix = "agent_inline_selector"
+                        )
+                    }
+                }
             }
 
             // Live Status & Proxy Health

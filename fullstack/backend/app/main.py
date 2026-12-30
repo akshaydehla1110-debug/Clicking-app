@@ -1,5 +1,6 @@
 import asyncio
 from contextlib import asynccontextmanager
+import hashlib
 from pathlib import Path
 from typing import Optional, Set
 
@@ -8,6 +9,13 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, HTMLResponse, PlainTextResponse
 from pydantic import BaseModel, Field
 
+from .ad_testing_service import (
+    AdScanRequest,
+    AdTestingService,
+    AdTestRunRequest,
+    render_ad_destination_html,
+    render_ad_sandbox_html,
+)
 from .agent_executor import CentralAiOrchestrator
 from .agent_memory import AgentMemoryStore
 from .agent_proxy_health import AgentProxyAddRequest, CredentialCipher
@@ -134,6 +142,7 @@ ai_orchestrator = CentralAiOrchestrator(
     on_event=_broadcast_json,
     extra_secrets=[settings.gemini_api_key, settings.lt_username, settings.lt_access_key],
 )
+ad_testing_service = AdTestingService(db_path=settings.proxy_db_path, ai_provider=ai_provider)
 
 
 @asynccontextmanager
@@ -169,6 +178,68 @@ app.add_middleware(
 @app.get("/api/health")
 async def health():
     return {"status": "ok", "proxydb_configured": bool(settings.proxydb_base_url)}
+
+
+def _repo_root() -> Path:
+    return Path(__file__).resolve().parents[3]
+
+
+def _resolve_apk_paths() -> dict[str, Path]:
+    root = _repo_root()
+    candidates = {
+        "release": [
+            root / "tabpulse-release.apk",
+            root / "app" / "build" / "outputs" / "apk" / "release" / "app-release.apk",
+            root / "public" / "tabpulse-release.apk",
+        ],
+        "debug": [
+            root / "tabpulse-debug.apk",
+            root / "public" / "tabpulse-debug.apk",
+            root / "app" / "build" / "outputs" / "apk" / "debug" / "app-debug.apk",
+            root / ".build-outputs" / "app-debug.apk",
+        ],
+    }
+    found: dict[str, Path] = {}
+    for variant, paths in candidates.items():
+        for candidate in paths:
+            if candidate.is_file():
+                found[variant] = candidate
+                break
+    return found
+
+
+@app.get("/api/apk/info")
+async def apk_info():
+    apks = _resolve_apk_paths()
+    variants = []
+    for variant, path in apks.items():
+        digest = hashlib.sha256(path.read_bytes()).hexdigest()
+        variants.append(
+            {
+                "variant": variant,
+                "filename": f"tabpulse-{variant}.apk",
+                "size_bytes": path.stat().st_size,
+                "sha256": digest,
+                "download_url": f"/api/apk/download?variant={variant}",
+            }
+        )
+    return {"available": bool(variants), "variants": variants}
+
+
+@app.get("/api/apk/download")
+async def download_apk(variant: str = Query(default="debug", pattern="^(debug|release)$")):
+    apks = _resolve_apk_paths()
+    target = apks.get(variant) or (apks.get("debug") if variant == "release" else None)
+    if target is None or not target.is_file():
+        raise HTTPException(
+            status_code=404,
+            detail=f"{variant} APK not built yet. Run ./gradlew :app:assembleDebug or :app:assembleRelease.",
+        )
+    return FileResponse(
+        path=target,
+        media_type="application/vnd.android.package-archive",
+        filename=f"tabpulse-{variant}.apk",
+    )
 
 
 @app.get("/api/state", response_model=SessionSnapshot)
@@ -694,6 +765,94 @@ async def download_lab_csv():
 async def clear_lab_test_ledger():
     lab_service.clear_test_ledger()
     return {"cleared": True}
+
+
+# ---- AI-Powered Website Ad Testing Automation System (Playwright) ----
+
+
+@app.get("/ad-testing/sandbox", response_class=HTMLResponse)
+async def serve_ad_testing_sandbox():
+    return render_ad_sandbox_html()
+
+
+@app.get("/ad-testing/destination", response_class=HTMLResponse)
+async def serve_ad_testing_destination(slot: str = "sandbox"):
+    return render_ad_destination_html(slot)
+
+
+@app.post("/api/ad-testing/scan")
+async def scan_website_ads(payload: AdScanRequest):
+    proxy = proxy_manager.get(payload.proxy_id) if payload.proxy_id else None
+    proxy_cfg = {"server": proxy.endpoint} if proxy else None
+    try:
+        report = await ad_testing_service.scan_website(
+            url=payload.url,
+            viewport=payload.viewport,
+            proxy_config=proxy_cfg,
+            authorized_owner=payload.authorized_owner,
+        )
+        if proxy:
+            proxy_manager.mark_used(proxy.id)
+        controller.log(
+            LogSeverity.INFO,
+            "AD_QA",
+            f"Scanned {report.url} ({report.viewport}): detected {report.total_detected} ad element(s).",
+        )
+        await controller.broadcast()
+        return report
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except Exception as exc:
+        raise HTTPException(status_code=502, detail=f"Playwright ad scan error: {str(exc)[:180]}") from exc
+
+
+@app.post("/api/ad-testing/test")
+async def test_website_ads(payload: AdTestRunRequest):
+    proxy = proxy_manager.get(payload.proxy_id) if payload.proxy_id else None
+    proxy_cfg = {"server": proxy.endpoint} if proxy else None
+    try:
+        report = await ad_testing_service.test_ads(
+            url=payload.url,
+            viewport=payload.viewport,
+            ad_ids=payload.ad_ids,
+            proxy_config=proxy_cfg,
+            authorized_owner=payload.authorized_owner,
+            allow_sandbox_clicks=payload.allow_sandbox_clicks,
+        )
+        if proxy:
+            proxy_manager.mark_used(proxy.id)
+        controller.log(
+            LogSeverity.CYCLE,
+            "AD_QA",
+            f"Ad Test [{report.viewport}] -> Passed={report.passed_count}, Failed={report.failed_count}, Pending={report.pending_count}.",
+        )
+        await controller.broadcast()
+        return report
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except Exception as exc:
+        raise HTTPException(status_code=502, detail=f"Playwright ad test error: {str(exc)[:180]}") from exc
+
+
+@app.get("/api/ad-testing/history")
+async def list_ad_testing_history(limit: int = Query(default=25, ge=1, le=100)):
+    return {"reports": ad_testing_service.list_history(limit=limit)}
+
+
+@app.delete("/api/ad-testing/history")
+async def clear_ad_testing_history():
+    ad_testing_service.clear_history()
+    return {"cleared": True}
+
+
+@app.get("/api/ad-testing/screenshots/{filename}")
+async def get_ad_testing_screenshot(filename: str):
+    if "/" in filename or "\\" in filename or ".." in filename or not filename.endswith(".png"):
+        raise HTTPException(status_code=400, detail="Invalid filename")
+    target = (SCREENSHOTS_DIR / filename).resolve()
+    if not str(target).startswith(str(SCREENSHOTS_DIR.resolve()) + "/") or not target.exists():
+        raise HTTPException(status_code=404, detail="Screenshot not found")
+    return FileResponse(str(target), media_type="image/png")
 
 
 # ---- LambdaTest Real Device Automation – Ad Testing Mode ----

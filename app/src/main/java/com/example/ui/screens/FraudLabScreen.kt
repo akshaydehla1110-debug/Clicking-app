@@ -56,9 +56,11 @@ import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import com.example.model.AdTestViewport
 import com.example.model.DeviceProfile
 import com.example.model.LedgerEventUi
 import com.example.model.QaUiState
+import com.example.ui.components.AdTestingSuitePanel
 import com.example.ui.components.AutonomousAgentCard
 import com.example.ui.components.LambdaTestCard
 import com.example.ui.components.MetricTile
@@ -104,6 +106,12 @@ fun FraudLabScreen(
     onAgentAction: (String) -> Unit,
     onToggleAdGuard: (Boolean) -> Unit = {},
     onToggleStagingTap: (Boolean) -> Unit = {},
+    onToggleAutoAdTest: (Boolean) -> Unit = {},
+    onScanWebsiteAds: (String?) -> Unit = {},
+    onTestWebsiteAds: (String?) -> Unit = {},
+    onSelectAdTestViewport: (AdTestViewport) -> Unit = {},
+    onAdTestUrlChange: (String) -> Unit = {},
+    onClearAdTestHistory: () -> Unit = {},
     modifier: Modifier = Modifier
 ) {
     val context = LocalContext.current
@@ -152,6 +160,20 @@ fun FraudLabScreen(
                         }
                     }
                 }
+            }
+
+            // AI-Powered Website Ad Testing Automation System (Fraud Lab Deployment)
+            item {
+                AdTestingSuitePanel(
+                    state = state,
+                    onUrlChange = onAdTestUrlChange,
+                    onSelectViewport = onSelectAdTestViewport,
+                    onToggleAutoAdTest = onToggleAutoAdTest,
+                    onScanAds = onScanWebsiteAds,
+                    onTestAds = onTestWebsiteAds,
+                    onClearHistory = onClearAdTestHistory,
+                    tagPrefix = "lab_ad_suite"
+                )
             }
 
             // Device Profile Matrix

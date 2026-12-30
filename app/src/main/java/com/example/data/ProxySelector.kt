@@ -5,6 +5,8 @@ import com.example.model.ProxyProtocol
 import com.example.model.ProxySelectionStrategy
 import com.example.model.ProxyStatus
 
+import java.util.Locale
+
 /**
  * Pure, deterministic proxy selection engine for authorized website QA
  * and network connectivity testing.
@@ -14,6 +16,12 @@ import com.example.model.ProxyStatus
  */
 object ProxySelector {
 
+    fun normalizeCountryCode(raw: String?): String? {
+        val clean = raw?.trim()?.uppercase(Locale.US) ?: return null
+        if (clean.isBlank() || clean == "ALL" || clean == "UNKNOWN") return null
+        return if (clean == "UK") "GB" else clean
+    }
+
     fun selectNext(
         proxies: List<ProxyEntry>,
         strategy: ProxySelectionStrategy = ProxySelectionStrategy.BEST_QUALITY,
@@ -22,14 +30,12 @@ object ProxySelector {
         currentProxyId: String? = null,
         excludeIds: Set<String> = emptySet()
     ): ProxyEntry? {
-        val normalizedCountry = countryFilter
-            ?.trim()
-            ?.takeIf { it.isNotEmpty() && !it.equals("ALL", ignoreCase = true) }
+        val normalizedCountry = normalizeCountryCode(countryFilter)
 
         val eligible = proxies
             .filter { it.status == ProxyStatus.WORKING }
             .filter { protocolFilter == null || it.protocol == protocolFilter }
-            .filter { normalizedCountry == null || it.country.equals(normalizedCountry, ignoreCase = true) }
+            .filter { normalizedCountry == null || normalizeCountryCode(it.country) == normalizedCountry }
 
         if (eligible.isEmpty()) return null
 
@@ -82,14 +88,12 @@ object ProxySelector {
         currentProxyId: String? = null,
         usedEndpointsInOpenTabs: Set<String> = emptySet()
     ): ProxyEntry? {
-        val normalizedCountry = countryFilter
-            ?.trim()
-            ?.takeIf { it.isNotEmpty() && !it.equals("ALL", ignoreCase = true) }
+        val normalizedCountry = normalizeCountryCode(countryFilter)
 
         val working = proxies
             .filter { it.status == ProxyStatus.WORKING }
             .filter { protocolFilter == null || it.protocol == protocolFilter }
-            .filter { normalizedCountry == null || it.country.equals(normalizedCountry, ignoreCase = true) }
+            .filter { normalizedCountry == null || normalizeCountryCode(it.country) == normalizedCountry }
 
         if (working.isEmpty()) return null
 

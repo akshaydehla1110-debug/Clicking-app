@@ -15,15 +15,19 @@ import androidx.sqlite.db.SupportSQLiteDatabase
         AutomationProfileEntity::class,
         AutomationRunEntity::class,
         CloudDeviceEntity::class,
-        DeviceAssignmentEntity::class
+        DeviceAssignmentEntity::class,
+        VpnProfileEntity::class,
+        VpnServerEntity::class,
+        VpnHistoryEventEntity::class
     ],
-    version = 5,
+    version = 6,
     exportSchema = false
 )
 abstract class TabPulseDatabase : RoomDatabase() {
     abstract fun proxyDao(): ProxyDao
     abstract fun qaLedgerDao(): QaLedgerDao
     abstract fun automationDao(): AutomationDao
+    abstract fun vpnDao(): VpnDao
 
     companion object {
         @Volatile
@@ -175,6 +179,70 @@ abstract class TabPulseDatabase : RoomDatabase() {
             }
         }
 
+        val MIGRATION_5_6 = object : Migration(5, 6) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL(
+                    """
+                    CREATE TABLE IF NOT EXISTS vpn_profiles (
+                        id TEXT NOT NULL PRIMARY KEY,
+                        name TEXT NOT NULL,
+                        providerType TEXT NOT NULL,
+                        providerName TEXT NOT NULL,
+                        protocol TEXT NOT NULL,
+                        preferredCountryCode TEXT,
+                        preferredTier TEXT NOT NULL,
+                        selectedServerId TEXT,
+                        autoSelectBestServer INTEGER NOT NULL,
+                        apiBaseUrl TEXT NOT NULL,
+                        endpointHost TEXT NOT NULL,
+                        endpointPort INTEGER NOT NULL,
+                        tunnelAddressCidr TEXT NOT NULL,
+                        dnsServers TEXT NOT NULL,
+                        mtu INTEGER NOT NULL,
+                        encryptedCredentialsBlob TEXT NOT NULL,
+                        updatedAtMs INTEGER NOT NULL
+                    )
+                    """.trimIndent()
+                )
+                db.execSQL(
+                    """
+                    CREATE TABLE IF NOT EXISTS vpn_servers (
+                        id TEXT NOT NULL PRIMARY KEY,
+                        hostname TEXT NOT NULL,
+                        provider TEXT NOT NULL,
+                        countryCode TEXT NOT NULL,
+                        countryName TEXT NOT NULL,
+                        city TEXT NOT NULL,
+                        region TEXT NOT NULL,
+                        ipv4 TEXT NOT NULL,
+                        port INTEGER NOT NULL,
+                        protocol TEXT NOT NULL,
+                        tier TEXT NOT NULL,
+                        isAvailable INTEGER NOT NULL,
+                        latencyMs INTEGER,
+                        reliabilityScore REAL NOT NULL,
+                        publicKey TEXT NOT NULL,
+                        lastCheckedAtMs INTEGER
+                    )
+                    """.trimIndent()
+                )
+                db.execSQL(
+                    """
+                    CREATE TABLE IF NOT EXISTS vpn_history_events (
+                        id TEXT NOT NULL PRIMARY KEY,
+                        eventType TEXT NOT NULL,
+                        status TEXT NOT NULL,
+                        serverName TEXT NOT NULL,
+                        countryCode TEXT NOT NULL,
+                        publicIp TEXT NOT NULL,
+                        details TEXT NOT NULL,
+                        timestampMs INTEGER NOT NULL
+                    )
+                    """.trimIndent()
+                )
+            }
+        }
+
         fun getInstance(context: Context): TabPulseDatabase {
             return INSTANCE ?: synchronized(this) {
                 INSTANCE ?: Room.databaseBuilder(
@@ -182,7 +250,7 @@ abstract class TabPulseDatabase : RoomDatabase() {
                     TabPulseDatabase::class.java,
                     "tabpulse_qa.db"
                 )
-                    .addMigrations(MIGRATION_1_2, MIGRATION_2_3, MIGRATION_3_4, MIGRATION_4_5)
+                    .addMigrations(MIGRATION_1_2, MIGRATION_2_3, MIGRATION_3_4, MIGRATION_4_5, MIGRATION_5_6)
                     .build()
                     .also { INSTANCE = it }
             }

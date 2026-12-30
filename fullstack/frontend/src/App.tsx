@@ -1,5 +1,6 @@
 import { useEffect, useState } from "react";
 import { ActionSequenceEditor } from "./ActionSequenceEditor";
+import { AdTestingDashboard } from "./AdTestingDashboard";
 import { AutonomousAgentPanel } from "./AutonomousAgentPanel";
 import { LambdaTestPanel } from "./LambdaTestPanel";
 import { PrivacyDiagnosticsPanel } from "./PrivacyDiagnosticsPanel";
@@ -65,8 +66,18 @@ export default function App() {
   const [selectedProxyId, setSelectedProxyId] = useState<string | null>(null);
   const [statusMsg, setStatusMsg] = useState<string | null>(null);
   const [proxyRefreshSignal, setProxyRefreshSignal] = useState(0);
+  const [apkVariants, setApkVariants] = useState<
+    Array<{ variant: string; filename: string; size_bytes: number; sha256: string; download_url: string }>
+  >([]);
 
   useEffect(() => {
+    fetch("/api/apk/info")
+      .then((r) => (r.ok ? r.json() : null))
+      .then((d) => {
+        if (d && Array.isArray(d.variants)) setApkVariants(d.variants);
+      })
+      .catch(() => {});
+
     fetch("/api/state")
       .then((r) => r.json())
       .then((d: SessionSnapshot) => setSnap(d))
@@ -205,6 +216,23 @@ export default function App() {
           </p>
         </div>
         <div className="row">
+          {apkVariants.map((apk) => (
+            <a
+              key={apk.variant}
+              href={apk.download_url}
+              download={apk.filename}
+              className="pill"
+              style={{
+                color: "#04121b",
+                background: "#38bdf8",
+                fontWeight: 700,
+                textDecoration: "none",
+              }}
+              title={`SHA-256: ${apk.sha256}`}
+            >
+              Download {apk.variant.toUpperCase()} APK ({(apk.size_bytes / (1024 * 1024)).toFixed(1)} MB)
+            </a>
+          ))}
           <span className="pill" style={{ color: "#a7f3d0", background: "#0a2e24" }}>
             SQLite DB · {snap.proxies.length} Saved
           </span>
@@ -585,6 +613,12 @@ export default function App() {
           )}
         </div>
       </section>
+
+      {/* AI-Powered Website Ad Testing Automation System (Playwright) */}
+      <AdTestingDashboard
+        selectedProxyId={selectedProxyId ?? snap.selected_proxy_id}
+        onStatus={setStatusMsg}
+      />
 
       {/* Staging Ad QA & Bot Detection Evaluation Lab */}
       <StagingLabPanel

@@ -3,6 +3,7 @@ package com.example.ui.screens
 import android.annotation.SuppressLint
 import android.graphics.Bitmap
 import android.webkit.ConsoleMessage
+import android.webkit.CookieManager
 import android.webkit.WebChromeClient
 import android.webkit.WebResourceError
 import android.webkit.WebResourceRequest
@@ -78,8 +79,10 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
 import com.example.data.SecurityGuards
+import com.example.model.AdTestViewport
 import com.example.model.QaTabRecord
 import com.example.model.QaUiState
+import com.example.ui.components.AutoAdTestStrip
 import com.example.ui.theme.AmberWarning
 import com.example.ui.theme.CyanPrimary
 import com.example.ui.theme.EmeraldContainer
@@ -87,6 +90,11 @@ import com.example.ui.theme.EmeraldOnContainer
 import com.example.ui.theme.EmeraldSuccess
 import com.example.ui.theme.JetBrainsMonoFontFamily
 import com.example.ui.theme.RoseError
+import com.example.vpn.VpnConnectionStatus
+import com.example.vpn.VpnCountryCatalog
+import com.example.vpn.VpnTunnelRouter
+import androidx.compose.ui.graphics.Color
+import kotlinx.coroutines.delay
 import java.io.ByteArrayInputStream
 
 @SuppressLint("SetJavaScriptEnabled")
@@ -105,6 +113,10 @@ fun BrowserSandboxScreen(
     onPauseMultiTabQueue: () -> Unit = {},
     onResumeMultiTabQueue: () -> Unit = {},
     onStopMultiTabQueue: () -> Unit = {},
+    onToggleAutoAdTest: (Boolean) -> Unit = {},
+    onTestWebsiteAds: (String?) -> Unit = {},
+    onScanWebsiteAds: (String?) -> Unit = {},
+    onSelectAdTestViewport: (AdTestViewport) -> Unit = {},
     modifier: Modifier = Modifier
 ) {
     val context = LocalContext.current
@@ -148,13 +160,29 @@ fun BrowserSandboxScreen(
         WebView(context).apply {
             settings.javaScriptEnabled = true
             settings.domStorageEnabled = true
+            settings.databaseEnabled = true
+            settings.loadsImagesAutomatically = true
+            settings.mediaPlaybackRequiresUserGesture = false
             settings.allowFileAccess = false
             settings.allowContentAccess = false
             settings.setSupportMultipleWindows(false)
-            settings.mixedContentMode = WebSettings.MIXED_CONTENT_NEVER_ALLOW
+            settings.mixedContentMode = WebSettings.MIXED_CONTENT_COMPATIBILITY_MODE
             settings.cacheMode = WebSettings.LOAD_NO_CACHE
             settings.useWideViewPort = true
             settings.loadWithOverviewMode = true
+            CookieManager.getInstance().setAcceptCookie(true)
+        }
+    }
+
+    LaunchedEffect(webView, state.blockThirdPartyAds) {
+        webView.settings.javaScriptCanOpenWindowsAutomatically = !state.blockThirdPartyAds
+        webView.settings.mixedContentMode = if (state.blockThirdPartyAds) {
+            WebSettings.MIXED_CONTENT_NEVER_ALLOW
+        } else {
+            WebSettings.MIXED_CONTENT_COMPATIBILITY_MODE
+        }
+        runCatching {
+            CookieManager.getInstance().setAcceptThirdPartyCookies(webView, !state.blockThirdPartyAds)
         }
     }
 
@@ -213,6 +241,18 @@ fun BrowserSandboxScreen(
                     currentOnError("WebView error: ${error?.description ?: "Load failed"}")
                 }
             }
+
+            override fun onReceivedHttpError(
+                view: WebView?,
+                request: WebResourceRequest?,
+                errorResponse: WebResourceResponse?
+            ) {
+                val code = errorResponse?.statusCode ?: 0
+                if (request?.isForMainFrame == true && VpnTunnelRouter.isProxyHttpFailure(code, VpnTunnelRouter.activeProxyRule != null)) {
+                    isLoading = false
+                    currentOnError("ERR_PROXY_CONNECTION_FAILED: Proxy returned HTTP $code for ${request.url}")
+                }
+            }
         }
 
         webView.webChromeClient = object : WebChromeClient() {
@@ -238,11 +278,22 @@ fun BrowserSandboxScreen(
         }
     }
 
+    LaunchedEffect(isLoading, effectiveUrl) {
+        if (isLoading && VpnTunnelRouter.activeProxyRule != null && !effectiveUrl.startsWith("file:///android_asset")) {
+            delay(7_500L)
+            if (isLoading && VpnTunnelRouter.activeProxyRule != null) {
+                isLoading = false
+                webView.stopLoading()
+                currentOnError("ERR_PROXY_CONNECTION_FAILED: Relay timed out after 7.5s")
+            }
+        }
+    }
+
     Column(modifier = modifier.fillMaxSize()) {
-        // Browser Chrome: Tab Strip + Navigation & Address Bar
+        // Browser Chrome: Tab Strip + Navigation & Address Bar (Translucent Liquid Glass)
         Surface(
-            color = MaterialTheme.colorScheme.surface,
-            border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant)
+            color = Color(0x9E0B1324),
+            border = BorderStroke(1.dp, Color(0x38FFFFFF))
         ) {
             Column(modifier = Modifier.fillMaxWidth()) {
                 // Horizontal Browser Tab Strip
@@ -455,6 +506,65 @@ fun BrowserSandboxScreen(
                         }
                     }
                 }
+
+                // Compact Ad Testing Automation bar inside Browser tab
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .horizontalScroll(rememberScrollState())
+                        .padding(horizontal = 8.dp, vertical = 4.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    Surface(
+                        onClick = { onToggleAutoAdTest(!state.autoAdTestEnabled) },
+                        shape = RoundedCornerShape(10.dp),
+                        color = if (state.autoAdTestEnabled) EmeraldContainer else Color(0x440D1628),
+                        border = BorderStroke(
+                            1.dp,
+                            if (state.autoAdTestEnabled) EmeraldSuccess else Color(0x38FFFFFF)
+                        ),
+                        modifier = Modifier
+                            .height(48.dp)
+                            .testTag("browser_auto_ad_test_chip")
+                    ) {
+                        Box(
+                            modifier = Modifier.padding(horizontal = 10.dp),
+                            contentAlignment = Alignment.Center
+                        ) {
+                            Text(
+                                text = if (state.autoAdTestEnabled) "Auto Ad Test: ON" else "Auto Ad Test: OFF",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = if (state.autoAdTestEnabled) EmeraldOnContainer else MaterialTheme.colorScheme.onSurface,
+                                fontWeight = FontWeight.Bold
+                            )
+                        }
+                    }
+
+                    Button(
+                        onClick = { onTestWebsiteAds(effectiveUrl) },
+                        enabled = !state.isScanningAds && !state.isTestingAds,
+                        modifier = Modifier
+                            .height(48.dp)
+                            .testTag("browser_test_ads_button"),
+                        shape = RoundedCornerShape(10.dp)
+                    ) {
+                        Text(
+                            text = if (state.isTestingAds) "Testing Ads..." else "Test Ads",
+                            style = MaterialTheme.typography.labelSmall,
+                            fontWeight = FontWeight.Bold
+                        )
+                    }
+
+                    state.latestAdTestReport?.let { rep ->
+                        Text(
+                            text = "P:${rep.passedCount} F:${rep.failedCount} Q:${rep.pendingCount}",
+                            style = MaterialTheme.typography.labelSmall.copy(fontFamily = JetBrainsMonoFontFamily),
+                            color = if (rep.failedCount > 0) RoseError else EmeraldSuccess,
+                            fontWeight = FontWeight.Bold
+                        )
+                    }
+                }
             }
         }
 
@@ -480,13 +590,17 @@ fun BrowserSandboxScreen(
             }
         }
 
-        // Bottom Telemetry Footer
+        // Bottom Telemetry Footer (VPN + Proxy + Ad Guard)
         val activeTabProxy = state.activeTab?.proxyUsed
             ?: selectedManualTab?.proxyUsed
             ?: state.selectedProxy?.displayEndpoint
+        val activeTabCountry = state.activeTab?.vpnCountryCode
+            ?: selectedManualTab?.vpnCountryCode
+            ?: state.vpnState.publicIpInfo?.countryCode
+            ?: state.vpnState.selectedCountryCode
         Surface(
-            color = MaterialTheme.colorScheme.surface,
-            border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant)
+            color = Color(0xAA0B1324),
+            border = BorderStroke(1.dp, Color(0x38FFFFFF))
         ) {
             Row(
                 modifier = Modifier
@@ -498,8 +612,24 @@ fun BrowserSandboxScreen(
                 Row(
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(6.dp),
-                    modifier = Modifier.weight(1f)
+                    modifier = Modifier
+                        .weight(1f)
+                        .horizontalScroll(rememberScrollState())
                 ) {
+                    val vpnUp = state.vpnState.connectionStatus == VpnConnectionStatus.CONNECTED
+                    Surface(
+                        shape = RoundedCornerShape(6.dp),
+                        color = if (vpnUp) EmeraldContainer else Color(0x441E293B)
+                    ) {
+                        val flag = activeTabCountry?.let { VpnCountryCatalog.flagEmoji(it) } ?: "🌐"
+                        Text(
+                            text = if (vpnUp) "$flag VPN ${state.vpnState.publicIpInfo?.ipAddress ?: activeTabCountry ?: "ON"}" else "$flag VPN OFF",
+                            modifier = Modifier.padding(horizontal = 7.dp, vertical = 3.dp),
+                            style = MaterialTheme.typography.labelSmall.copy(fontFamily = JetBrainsMonoFontFamily),
+                            color = if (vpnUp) EmeraldOnContainer else MaterialTheme.colorScheme.onSurfaceVariant,
+                            fontWeight = FontWeight.Bold
+                        )
+                    }
                     Surface(
                         shape = RoundedCornerShape(6.dp),
                         color = if (effectiveUrl == SecurityGuards.SAFE_SANDBOX_ASSET_URL || state.blockThirdPartyAds) {
