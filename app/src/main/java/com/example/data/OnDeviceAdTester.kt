@@ -112,7 +112,17 @@ class OnDeviceAdTester(private val context: Context) {
             }
 
             if (loaded) {
-                delay(650L)
+                delay(550L)
+                // Sweep down and back to top so lazy-loaded ad containers mount before scanning
+                for (pct in listOf(0.45f, 0.88f, 0.0f)) {
+                    withContext(Dispatchers.Main) {
+                        webViewHolder[0]?.evaluateJavascript(
+                            "window.scrollTo(0, Math.round(Math.max(0, document.documentElement.scrollHeight - window.innerHeight) * $pct));",
+                            null
+                        )
+                    }
+                    delay(220L)
+                }
             }
 
             val extraction = withContext(Dispatchers.Main) {
@@ -138,7 +148,7 @@ class OnDeviceAdTester(private val context: Context) {
                 }
 
                 val jsDeferred = CompletableDeferred<String>()
-                wv.evaluateJavascript(DETECT_ADS_JS) { raw ->
+                wv.evaluateJavascript(AdSectionDetectorJs.DETECT_ALL_ADS_JS) { raw ->
                     jsDeferred.complete(raw ?: "[]")
                 }
                 val rawJson = withTimeoutOrNull(4_000L) { jsDeferred.await() } ?: "[]"
@@ -433,78 +443,5 @@ class OnDeviceAdTester(private val context: Context) {
         return runCatching {
             java.net.URI(baseUrl).resolve(href).toString()
         }.getOrDefault(href)
-    }
-
-    companion object {
-        private val DETECT_ADS_JS = """
-            (function() {
-              try {
-                var set = [];
-                var pushUnique = function(el) { if (el && set.indexOf(el) === -1) set.push(el); };
-                var queries = [
-                  '[data-mock-ad="true"]',
-                  '[data-staging-test-ad="true"]',
-                  '[data-ad-slot]',
-                  'ins.adsbygoogle',
-                  'iframe[id*="ad" i], iframe[src*="ad" i]',
-                  'div[id*="ad" i], section[id*="ad" i]',
-                  'div[class*="ad-" i], div[class*="ad_" i], div[class*="sponsored" i]',
-                  'a[data-ad-dest], [aria-label*="advertisement" i], [aria-label*="sponsored" i]'
-                ];
-                queries.forEach(function(q) {
-                  try { document.querySelectorAll(q).forEach(pushUnique); } catch(e) {}
-                });
-                var makeSel = function(el) {
-                  if (!el) return '';
-                  if (el.id) return '#' + el.id;
-                  var ds = el.getAttribute('data-slot-id');
-                  if (ds) return '[data-slot-id="' + ds + '"]';
-                  var tag = el.tagName.toLowerCase();
-                  var cls = (typeof el.className === 'string' ? el.className : '').trim().split(/\s+/).filter(Boolean).slice(0,2);
-                  if (cls.length) return tag + '.' + cls.join('.');
-                  return tag;
-                };
-                var out = [];
-                for (var i = 0; i < set.length && out.length < 20; i++) {
-                  var el = set[i];
-                  var st = window.getComputedStyle(el);
-                  if (st.display === 'none' || st.visibility === 'hidden') continue;
-                  var r = el.getBoundingClientRect();
-                  if (r.width < 20 || r.height < 16) continue;
-                  var link = el.tagName.toLowerCase() === 'a' ? el : (el.querySelector('a[href]') || el.closest('a[href]'));
-                  var btn = el.querySelector('button, [role="button"], [data-ad-dest]');
-                  var clickEl = link || btn || el;
-                  var img = el.tagName.toLowerCase() === 'img' ? el : el.querySelector('img');
-                  var dest = (link && link.getAttribute('href')) ||
-                    el.getAttribute('data-ad-dest') ||
-                    (btn && btn.getAttribute('data-ad-dest')) ||
-                    (el.tagName.toLowerCase() === 'iframe' ? (el.getAttribute('src') || '') : '') || '';
-                  var title = el.getAttribute('data-ad-title') ||
-                    el.getAttribute('aria-label') ||
-                    (img && img.getAttribute('alt')) ||
-                    (el.innerText || '').trim().split('\n')[0] ||
-                    el.id ||
-                    ('Ad Slot #' + (out.length + 1));
-                  out.push({
-                    slotId: el.getAttribute('data-slot-id') || el.id || ('ad-slot-' + (out.length + 1)),
-                    title: String(title).slice(0, 100),
-                    imageUrl: img ? (img.currentSrc || img.getAttribute('src') || '') : '',
-                    destinationUrl: dest,
-                    clickableSelector: makeSel(clickEl),
-                    x: Math.round(r.left),
-                    y: Math.round(r.top),
-                    width: Math.round(r.width),
-                    height: Math.round(r.height),
-                    isVisible: r.width >= 20 && r.height >= 16,
-                    isClickable: Boolean(link || btn || el.onclick || r.width >= 20),
-                    isMock: el.getAttribute('data-mock-ad') === 'true' || el.getAttribute('data-staging-test-ad') === 'true'
-                  });
-                }
-                return JSON.stringify(out);
-              } catch(err) {
-                return '[]';
-              }
-            })();
-        """.trimIndent()
     }
 }

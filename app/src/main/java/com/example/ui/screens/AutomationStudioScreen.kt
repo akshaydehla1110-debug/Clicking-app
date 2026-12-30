@@ -75,6 +75,7 @@ import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
+import com.example.data.CloudProviderType
 import com.example.model.AdTestViewport
 import com.example.model.AutomationActionType
 import com.example.model.AutomationProfile
@@ -157,6 +158,7 @@ fun AutomationStudioScreen(
     onDeleteRun: (String) -> Unit,
     onOpenAllLogs: () -> Unit,
     onSyncCloudDevices: () -> Unit = {},
+    onSelectCloudProvider: (CloudProviderType) -> Unit = {},
     onAutoAssignCloudDevice: (Boolean) -> Unit = {},
     onReleaseCloudDevice: () -> Unit = {},
     onStartCloudWorkflow: () -> Unit = {},
@@ -1114,6 +1116,30 @@ fun AutomationStudioScreen(
                                         TelemetryLine("Status", profile.deviceAssignmentStatus)
                                     }
                                 }
+
+                                Text("Cloud Device Provider Integration", style = MaterialTheme.typography.labelMedium, color = CyanPrimary)
+                                Row(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .horizontalScroll(rememberScrollState()),
+                                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                                ) {
+                                    CloudProviderType.entries.forEach { cp ->
+                                        FilterChip(
+                                            selected = state.selectedCloudProvider == cp,
+                                            onClick = { onSelectCloudProvider(cp) },
+                                            label = { Text(cp.displayName) },
+                                            modifier = Modifier
+                                                .height(48.dp)
+                                                .testTag("cloud_provider_${cp.id}")
+                                        )
+                                    }
+                                }
+                                Text(
+                                    text = "Required backend secrets (${state.selectedCloudProvider.displayName}): ${state.selectedCloudProvider.requiredCredentials}",
+                                    style = MaterialTheme.typography.labelSmall.copy(fontFamily = JetBrainsMonoFontFamily),
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                )
 
                                 state.deviceAssignmentMessage?.let { msg ->
                                     Text(msg, style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.primary)

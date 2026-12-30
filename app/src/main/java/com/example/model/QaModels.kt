@@ -1,6 +1,8 @@
 package com.example.model
 
 import androidx.compose.runtime.Immutable
+import com.example.data.CloudProviderHealth
+import com.example.data.CloudProviderType
 import com.example.vpn.VpnBridgeStatus
 import com.example.vpn.VpnState
 import java.util.UUID
@@ -420,6 +422,8 @@ data class QaUiState(
     val cloudWorkflowStatus: CloudWorkflowStatusUi = CloudWorkflowStatusUi(),
     val deviceAssignmentMessage: String? = null,
     val isSyncingCloudDevices: Boolean = false,
+    val selectedCloudProvider: CloudProviderType = CloudProviderType.LAMBDATEST,
+    val cloudProviderHealth: CloudProviderHealth? = null,
     // Central AI Brain Orchestrator (delegated strictly to FastAPI backend; zero AI keys on device)
     val aiBrainModeEnabled: Boolean = true,
     val aiActiveTask: AiTaskUi? = null,

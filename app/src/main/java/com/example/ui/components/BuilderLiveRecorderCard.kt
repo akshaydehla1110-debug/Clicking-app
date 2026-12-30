@@ -355,15 +355,17 @@ fun BuilderLiveRecorderCard(
 
     LaunchedEffect(isWebLoading, urlText) {
         if (isWebLoading && VpnTunnelRouter.activeProxyRule != null) {
-            delay(7500L)
+            delay(4500L)
             if (isWebLoading && VpnTunnelRouter.activeProxyRule != null) {
                 isWebLoading = false
                 webLoadError = "Relay stalled — switched WebView to Direct & retrying"
-                currentOnWebViewError("ERR_TIMED_OUT: Relay stalled", urlText)
-                val resolved = resolveBuilderSafeUrl(urlText)
-                if (resolved != null) {
-                    webView.stopLoading()
-                    webView.loadUrl(resolved)
+                VpnTunnelRouter.suspendWebViewProxyFallback(lockForSession = true) {
+                    currentOnWebViewError("ERR_TIMED_OUT: Relay stalled", urlText)
+                    val resolved = resolveBuilderSafeUrl(urlText)
+                    if (resolved != null) {
+                        webView.stopLoading()
+                        webView.loadUrl(resolved)
+                    }
                 }
             }
         }

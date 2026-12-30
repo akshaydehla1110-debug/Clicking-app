@@ -238,7 +238,9 @@ fun BrowserSandboxScreen(
             ) {
                 if (request?.isForMainFrame == true) {
                     isLoading = false
-                    currentOnError("WebView error: ${error?.description ?: "Load failed"}")
+                    val code = error?.errorCode ?: -1
+                    val desc = error?.description?.toString()?.takeIf { it.isNotBlank() } ?: "Load failed"
+                    currentOnError("WebView net::$code ($desc)")
                 }
             }
 
@@ -280,11 +282,11 @@ fun BrowserSandboxScreen(
 
     LaunchedEffect(isLoading, effectiveUrl) {
         if (isLoading && VpnTunnelRouter.activeProxyRule != null && !effectiveUrl.startsWith("file:///android_asset")) {
-            delay(7_500L)
+            delay(4_500L)
             if (isLoading && VpnTunnelRouter.activeProxyRule != null) {
                 isLoading = false
                 webView.stopLoading()
-                currentOnError("ERR_PROXY_CONNECTION_FAILED: Relay timed out after 7.5s")
+                currentOnError("ERR_PROXY_CONNECTION_FAILED: Relay timed out after 4.5s")
             }
         }
     }

@@ -273,8 +273,9 @@ fun AgentScreen(
             ) {
                 if (request?.isForMainFrame == true) {
                     isWebLoading = false
+                    val code = error?.errorCode ?: -1
                     val desc = error?.description?.toString()?.takeIf { it.isNotBlank() } ?: "WebView load failed"
-                    currentOnAgentWebViewError(desc, request.url?.toString().orEmpty())
+                    currentOnAgentWebViewError("net::$code ($desc)", request.url?.toString().orEmpty())
                 }
             }
 
@@ -317,12 +318,12 @@ fun AgentScreen(
     LaunchedEffect(isWebLoading, state.agentActiveUrl) {
         val target = state.agentActiveUrl
         if (isWebLoading && VpnTunnelRouter.activeProxyRule != null && !target.startsWith("file:///android_asset")) {
-            delay(7_500L)
+            delay(4_500L)
             if (isWebLoading && VpnTunnelRouter.activeProxyRule != null) {
                 isWebLoading = false
                 agentWebView.stopLoading()
                 currentOnAgentWebViewError(
-                    "ERR_PROXY_CONNECTION_FAILED: Relay timed out after 7.5s",
+                    "ERR_PROXY_CONNECTION_FAILED: Relay timed out after 4.5s",
                     target
                 )
             }

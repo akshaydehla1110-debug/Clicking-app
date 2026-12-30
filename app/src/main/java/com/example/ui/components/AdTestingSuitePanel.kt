@@ -273,7 +273,7 @@ fun AdTestingSuitePanel(
                             fontWeight = FontWeight.Bold
                         )
                         Text(
-                            text = "Scans authorized pages, captures ad screenshots & verifies clickable destinations safely",
+                            text = "Detects every ad section on the page, captures screenshots & verifies/clicks all safe placements",
                             style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant
                         )
@@ -346,7 +346,7 @@ fun AdTestingSuitePanel(
                         Icon(Icons.Rounded.FindInPage, contentDescription = null, modifier = Modifier.size(16.dp))
                     }
                     Spacer(modifier = Modifier.width(6.dp))
-                    Text(if (state.isScanningAds) "Scanning..." else "Scan Ads")
+                    Text(if (state.isScanningAds) "Scanning..." else "Scan All Ads")
                 }
 
                 Button(
@@ -365,7 +365,7 @@ fun AdTestingSuitePanel(
                         Icon(Icons.Rounded.AdsClick, contentDescription = null, modifier = Modifier.size(16.dp))
                     }
                     Spacer(modifier = Modifier.width(6.dp))
-                    Text(if (state.isTestingAds) "Testing..." else "Test Ads", fontWeight = FontWeight.Bold)
+                    Text(if (state.isTestingAds) "Testing..." else "Test & Click Ads", fontWeight = FontWeight.Bold)
                 }
             }
 

@@ -654,6 +654,22 @@ class VpnRepository(
     }
 
     private fun verifyRelayWebPageFetch(client: OkHttpClient): Boolean {
+        val reach204 = listOf(
+            "https://www.google.com/generate_204",
+            "https://connectivitycheck.gstatic.com/generate_204"
+        ).any { url ->
+            runCatching {
+                val req = Request.Builder()
+                    .url(url)
+                    .header("User-Agent", "Mozilla/5.0 (Linux; Android 14) AppleWebKit/537.36 Chrome/126.0 Mobile Safari/537.36")
+                    .build()
+                client.newCall(req).execute().use { resp ->
+                    resp.code in 200..399
+                }
+            }.getOrDefault(false)
+        }
+        if (!reach204) return false
+
         val testUrls = listOf(
             "https://example.com/",
             "https://www.cloudflare.com/cdn-cgi/trace"

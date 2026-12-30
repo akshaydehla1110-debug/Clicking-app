@@ -3,12 +3,21 @@ package com.example
 import android.content.Context
 import androidx.room.Room
 import androidx.test.core.app.ApplicationProvider
+import com.example.data.AdSectionDetectorJs
+import com.example.data.CloudDeviceProviderRegistry
+import com.example.data.CloudProviderType
+import com.example.data.DeviceAssignmentSelector
 import com.example.data.ProxySelector
 import com.example.data.SettingsStore
 import com.example.data.StoredSettings
 import com.example.data.WebViewClickExecutor
+import com.example.data.local.AutomationRepository
 import com.example.data.local.TabPulseDatabase
 import com.example.model.AdTestViewport
+import com.example.model.AutomationActionType
+import com.example.model.AutomationStepCodec
+import com.example.model.CloudDeviceUi
+import com.example.model.DeviceAssignmentUi
 import com.example.model.ProxyEntry
 import com.example.model.ProxyProtocol
 import com.example.model.ProxySelectionStrategy
@@ -375,17 +384,21 @@ class VpnAutomationIntegrationTest {
         // Proxy error / HTTP failure detection and direct fallback recovery
         assertTrue(VpnTunnelRouter.isProxyHttpFailure(407, hasActiveProxy = true))
         assertTrue(VpnTunnelRouter.isProxyHttpFailure(502, hasActiveProxy = true))
+        assertTrue(VpnTunnelRouter.isProxyHttpFailure(500, hasActiveProxy = true))
         assertFalse(VpnTunnelRouter.isProxyHttpFailure(502, hasActiveProxy = false))
         assertTrue(VpnTunnelRouter.isProxyOrTunnelError("net::ERR_PROXY_CONNECTION_FAILED"))
         assertTrue(VpnTunnelRouter.isProxyOrTunnelError("net::ERR_TUNNEL_CONNECTION_FAILED"))
+        assertTrue(VpnTunnelRouter.isProxyOrTunnelError("WebView net::-6 (ERR_CONNECTION_REFUSED)"))
         assertFalse(VpnTunnelRouter.isProxyOrTunnelError(""))
 
-        VpnTunnelRouter.suspendWebViewProxyFallback()
+        VpnTunnelRouter.suspendWebViewProxyFallback(lockForSession = true)
         assertTrue(VpnTunnelRouter.isWebViewFallbackDirect)
+        assertTrue(VpnTunnelRouter.stickyDirectWebViewForSession)
         assertEquals(null, VpnTunnelRouter.activeProxyRule)
         assertEquals(null, VpnTunnelRouter.activeJavaProxy)
         VpnTunnelRouter.clearSynchronouslyStateOnly()
         assertFalse(VpnTunnelRouter.isWebViewFallbackDirect)
+        assertFalse(VpnTunnelRouter.stickyDirectWebViewForSession)
 
         // Pin X/Y coordinate parser
         assertEquals(50f to 75f, WebViewClickExecutor.parseXyPercent("xy:50%,75%"))
@@ -402,5 +415,53 @@ class VpnAutomationIntegrationTest {
         assertTrue(ui.autoMatchProxyToVpnCountry)
         assertFalse(ui.autoAdTestEnabled)
         assertEquals(AdTestViewport.MOBILE, ui.adTestViewport)
+    }
+
+    @Test
+    fun `ad-click QA preset, step codec, OEM device auto-assignment, and cloud provider registry`() {
+        val presets = AutomationRepository.defaultBuiltInProfiles()
+        val adPreset = presets.firstOrNull { it.id == "preset-ad-click-qa" }
+        assertNotNull(adPreset)
+        assertTrue(adPreset!!.steps.any { it.actionType == AutomationActionType.SCAN_ADS })
+        val testAdStep = adPreset.steps.firstOrNull { it.actionType == AutomationActionType.TEST_AD_SLOT }
+        assertNotNull(testAdStep)
+        assertEquals("ALL", testAdStep?.selectorValue)
+
+        // Deep ad-section detector covers explicit slots, adsense, iframes, sponsored labels, and dedupe
+        val js = AdSectionDetectorJs.DETECT_ALL_ADS_JS
+        assertTrue(js.contains("[data-ad-slot]"))
+        assertTrue(js.contains("ins.adsbygoogle"))
+        assertTrue(js.contains("sponsored"))
+        assertTrue(js.contains("clickableSelector"))
+        assertTrue(js.contains("containerSelector"))
+
+        val roundTrip = AutomationStepCodec.fromJson(AutomationStepCodec.toJson(adPreset.steps))
+        assertEquals(adPreset.steps.map { it.actionType }, roundTrip.map { it.actionType })
+
+        // Diverse OEM auto-assignment avoids busy or already-locked manufacturers
+        val devices = listOf(
+            CloudDeviceUi("Galaxy S24", "Samsung", "14", isAvailable = true, isBusy = false),
+            CloudDeviceUi("Pixel 8 Pro", "Google", "14", isAvailable = true, isBusy = false)
+        )
+        val activeLocks = listOf(
+            DeviceAssignmentUi(
+                id = "a1",
+                automationId = "other-auto",
+                automationName = "Other",
+                deviceName = "Galaxy S24",
+                manufacturer = "Samsung",
+                osVersion = "14",
+                status = "ASSIGNED"
+            )
+        )
+        val pick = DeviceAssignmentSelector.selectNext(devices, activeLocks, automationIdBeingAssigned = "preset-ad-click-qa")
+        assertEquals("Pixel 8 Pro", pick.selectedDevice?.deviceName)
+
+        // All cloud device provider adapters expose explicit backend credentials without mock devices
+        CloudProviderType.entries.forEach { providerType ->
+            val client = CloudDeviceProviderRegistry.get(providerType)
+            assertEquals(providerType, client.providerType)
+            assertTrue(providerType.requiredCredentials.isNotBlank())
+        }
     }
 }

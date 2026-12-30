@@ -32,8 +32,10 @@ class AutomationRepository(private val dao: AutomationDao) {
     }
 
     suspend fun ensureBuiltInProfiles() {
-        if (dao.profileCount() == 0) {
-            dao.upsertProfiles(defaultBuiltInProfiles().map { it.toEntity() })
+        val existingIds = dao.getAllProfileIds().toSet()
+        val missing = defaultBuiltInProfiles().filter { it.id !in existingIds }
+        if (missing.isNotEmpty()) {
+            dao.upsertProfiles(missing.map { it.toEntity() })
         }
     }
 
@@ -331,6 +333,62 @@ class AutomationRepository(private val dao: AutomationDao) {
                         actionType = AutomationActionType.WAIT,
                         label = "Stabilize Render",
                         delayMs = 1000L
+                    )
+                )
+            ),
+            AutomationProfile(
+                id = "preset-ad-click-qa",
+                name = "Ad Click & Placement QA",
+                category = ProfileCategory.AD_QA,
+                targetUrl = "local://safe_qa_page.html",
+                repeatMode = RepeatMode.ONCE,
+                repeatCount = 1,
+                cooldownSeconds = 4,
+                maxSessionDurationSeconds = 90,
+                retryAttempts = 1,
+                captureScreenshot = true,
+                isBuiltIn = true,
+                steps = listOf(
+                    AutomationStep(
+                        actionType = AutomationActionType.OPEN_PAGE,
+                        label = "Open Authorized QA / Ad Sandbox Page",
+                        url = "local://safe_qa_page.html",
+                        timeoutSeconds = 15,
+                        waitUntilLoaded = true,
+                        delayMs = 700L
+                    ),
+                    AutomationStep(
+                        actionType = AutomationActionType.SCAN_ADS,
+                        label = "Scan Visible Ad Slots",
+                        timeoutSeconds = 10,
+                        delayMs = 600L
+                    ),
+                    AutomationStep(
+                        actionType = AutomationActionType.SCROLL_DOWN,
+                        label = "Scroll to Ad Placement #1",
+                        scrollDistancePx = 360,
+                        scrollSpeedMs = 450,
+                        delayMs = 700L
+                    ),
+                    AutomationStep(
+                        actionType = AutomationActionType.TEST_AD_SLOT,
+                        label = "Detect & Click All Sandbox Ads",
+                        selectorType = SelectorType.CSS,
+                        selectorValue = "ALL",
+                        timeoutSeconds = 12,
+                        confirmClick = false,
+                        delayMs = 800L
+                    ),
+                    AutomationStep(
+                        actionType = AutomationActionType.SCREENSHOT,
+                        label = "Capture Ad Test Proof",
+                        screenshotLabel = "ad_qa_proof",
+                        delayMs = 400L
+                    ),
+                    AutomationStep(
+                        actionType = AutomationActionType.CLOSE_SESSION,
+                        label = "Close WebView Session",
+                        delayMs = 300L
                     )
                 )
             )

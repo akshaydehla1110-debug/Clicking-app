@@ -18,7 +18,9 @@ enum class AutomationActionType(
     RELOAD_PAGE("Reload Page", "RELOAD", "Reload the active test page"),
     CLOSE_SESSION("Close Session", "CLOSE", "Close the active WebView session safely"),
     WAIT_FOR_ELEMENT("Wait For Element", "WAIT_EL", "Wait until target element becomes visible"),
-    SCREENSHOT("Screenshot", "SNAP", "Capture screenshot of the current QA page")
+    SCREENSHOT("Screenshot", "SNAP", "Capture screenshot of the current QA page"),
+    SCAN_ADS("Scan Page Ads", "AD_SCAN", "Detect visible ad slots, coordinates, selectors & links"),
+    TEST_AD_SLOT("Test Ad Click", "AD_TEST", "Click-test authorized sandbox/staging ad slot or safely verify live slot")
 }
 
 enum class SelectorType(val label: String) {
@@ -49,6 +51,7 @@ enum class ProfileCategory(val label: String) {
     NAVIGATION("Navigation QA"),
     FORM("Form Testing"),
     SCROLL("Scroll Testing"),
+    AD_QA("Ad Placement QA"),
     CUSTOM("Custom Testing")
 }
 

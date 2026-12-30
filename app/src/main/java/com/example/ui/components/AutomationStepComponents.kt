@@ -100,9 +100,9 @@ fun AutomationStepCard(
 
     val badgeColor = when (step.actionType) {
         AutomationActionType.OPEN_PAGE, AutomationActionType.RELOAD_PAGE, AutomationActionType.GO_BACK -> CyanPrimary
-        AutomationActionType.CLICK_ELEMENT, AutomationActionType.WAIT_FOR_ELEMENT -> EmeraldSuccess
+        AutomationActionType.CLICK_ELEMENT, AutomationActionType.WAIT_FOR_ELEMENT, AutomationActionType.TEST_AD_SLOT -> EmeraldSuccess
         AutomationActionType.SCROLL_DOWN, AutomationActionType.SCROLL_UP -> VioletInfo
-        AutomationActionType.WAIT, AutomationActionType.SCREENSHOT -> AmberWarning
+        AutomationActionType.WAIT, AutomationActionType.SCREENSHOT, AutomationActionType.SCAN_ADS -> AmberWarning
         AutomationActionType.CLOSE_SESSION -> RoseError
     }
 
@@ -299,6 +299,10 @@ private fun buildStepSummary(step: AutomationStep): String = when (step.actionTy
         "Wait visible ${step.selectorType.name}: ${step.selectorValue.ifBlank { "(missing)" }} (${step.timeoutSeconds}s)"
     AutomationActionType.SCREENSHOT ->
         "Capture PNG: ${step.screenshotLabel}"
+    AutomationActionType.SCAN_ADS ->
+        "Scan visible ad containers, coordinates & links · Timeout ${step.timeoutSeconds}s"
+    AutomationActionType.TEST_AD_SLOT ->
+        "Safe Ad Test [${step.selectorType.name}: ${step.selectorValue.ifBlank { "Auto Slot" }}] · Timeout ${step.timeoutSeconds}s"
 }
 
 @Composable
@@ -511,11 +515,66 @@ fun ActionEditorDialog(
                         }
                     }
 
-                    AutomationActionType.RELOAD_PAGE -> {
+                    AutomationActionType.TEST_AD_SLOT -> {
+                        Row(
+                            modifier = Modifier.horizontalScroll(rememberScrollState()),
+                            horizontalArrangement = Arrangement.spacedBy(6.dp)
+                        ) {
+                            SelectorType.entries.forEach { st ->
+                                FilterChip(
+                                    selected = selectorType == st,
+                                    onClick = { selectorType = st },
+                                    label = { Text(st.label) },
+                                    modifier = Modifier.height(48.dp)
+                                )
+                            }
+                        }
+
+                        OutlinedTextField(
+                            value = selectorValue,
+                            onValueChange = { selectorValue = it },
+                            label = { Text("Ad Slot Selector (optional for auto-detect)") },
+                            placeholder = { Text("#inspect-1 or [data-mock-ad='true'] a") },
+                            singleLine = true,
+                            modifier = Modifier.fillMaxWidth(),
+                            textStyle = MaterialTheme.typography.bodySmall.copy(fontFamily = JetBrainsMonoFontFamily)
+                        )
+
+                        Text(
+                            text = "Runs real click verification on sandbox/staging placements only; live third-party ads are checked safely without generating artificial clicks.",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = EmeraldSuccess
+                        )
+
                         OutlinedTextField(
                             value = timeoutSec,
                             onValueChange = { timeoutSec = it.filter { c -> c.isDigit() }.take(3) },
-                            label = { Text("Reload Timeout (sec)") },
+                            label = { Text("Slot Timeout (sec)") },
+                            keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+                            singleLine = true,
+                            modifier = Modifier.fillMaxWidth()
+                        )
+
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Text("Prompt ad-test confirmation", style = MaterialTheme.typography.bodySmall)
+                            Switch(checked = confirmClick, onCheckedChange = { confirmClick = it })
+                        }
+                    }
+
+                    AutomationActionType.RELOAD_PAGE, AutomationActionType.SCAN_ADS -> {
+                        OutlinedTextField(
+                            value = timeoutSec,
+                            onValueChange = { timeoutSec = it.filter { c -> c.isDigit() }.take(3) },
+                            label = {
+                                Text(
+                                    if (actionType == AutomationActionType.SCAN_ADS) "Scan Timeout (sec)"
+                                    else "Reload Timeout (sec)"
+                                )
+                            },
                             keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
                             singleLine = true,
                             modifier = Modifier.fillMaxWidth()

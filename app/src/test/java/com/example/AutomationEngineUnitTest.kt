@@ -19,7 +19,7 @@ import org.robolectric.annotation.Config
 class AutomationEngineUnitTest {
 
     @Test
-    fun `steps JSON codec roundtrips all 10 action types accurately`() {
+    fun `steps JSON codec roundtrips all action types accurately`() {
         val steps = AutomationActionType.entries.mapIndexed { idx, type ->
             AutomationStep(
                 id = "step-$idx",
@@ -41,7 +41,7 @@ class AutomationEngineUnitTest {
         val encoded = AutomationStepCodec.toJson(steps)
         val decoded = AutomationStepCodec.fromJson(encoded)
 
-        assertEquals(10, decoded.size)
+        assertEquals(AutomationActionType.entries.size, decoded.size)
         steps.forEachIndexed { idx, expected ->
             val actual = decoded[idx]
             assertEquals(expected.actionType, actual.actionType)
@@ -60,7 +60,7 @@ class AutomationEngineUnitTest {
     }
 
     @Test
-    fun `default built-in profiles cover all 6 QA workflows`() {
+    fun `default built-in profiles cover all QA workflows including ad placement QA`() {
         val presets = AutomationRepository.defaultBuiltInProfiles()
         val names = presets.map { it.name }.toSet()
 
@@ -70,6 +70,7 @@ class AutomationEngineUnitTest {
         assertTrue(names.contains("Form Testing"))
         assertTrue(names.contains("Scroll Testing"))
         assertTrue(names.contains("Custom Testing"))
+        assertTrue(names.contains("Ad Click & Placement QA"))
         assertTrue(presets.all { it.steps.isNotEmpty() && it.isBuiltIn })
     }
 

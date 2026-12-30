@@ -25,6 +25,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
+import org.json.JSONArray
 import org.json.JSONObject
 import java.io.ByteArrayInputStream
 import java.io.File
@@ -443,6 +444,182 @@ class AutomationWebViewBridge(
             "Element not found after ${timeoutSeconds}s [$selectorType: $cleanSel]",
             isRetryable = true
         )
+    }
+
+    suspend fun scanPageAds(timeoutSeconds: Int = 10): StepOutcome {
+        val wv = activeWebView ?: return StepOutcome.Failure("No open WebView session to scan ads", isRetryable = false)
+        // Brief scroll sweep to mount lazy-loaded ad containers
+        for (pct in listOf(0.45f, 0.88f, 0.0f)) {
+            withContext(Dispatchers.Main) {
+                wv.evaluateJavascript(
+                    "window.scrollTo(0, Math.round(Math.max(0, document.documentElement.scrollHeight - window.innerHeight) * $pct));",
+                    null
+                )
+            }
+            delay(180L)
+        }
+        val raw = withTimeoutOrNull(timeoutSeconds.coerceIn(2, 60) * 1000L) {
+            evalJs(wv, AdSectionDetectorJs.DETECT_ALL_ADS_JS)
+        } ?: "[]"
+        val arr = runCatching { JSONArray(raw) }.getOrNull() ?: JSONArray()
+        var visible = 0
+        var mockCount = 0
+        var clickable = 0
+        val slotLabels = mutableListOf<String>()
+        for (i in 0 until arr.length()) {
+            val item = arr.optJSONObject(i) ?: continue
+            if (item.optBoolean("isVisible", true)) visible++
+            if (item.optBoolean("isMock", false)) mockCount++
+            if (item.optBoolean("isClickable", false)) clickable++
+            if (slotLabels.size < 5) {
+                slotLabels.add(item.optString("slotId", "ad-${i + 1}"))
+            }
+        }
+        // Highlight all detected ad containers briefly
+        withContext(Dispatchers.Main) {
+            val sels = (0 until arr.length()).mapNotNull {
+                arr.optJSONObject(it)?.optString("containerSelector")?.takeIf { s -> s.isNotBlank() }
+            }
+            if (sels.isNotEmpty()) {
+                val jsonArr = JSONArray(sels).toString()
+                wv.evaluateJavascript(
+                    "(function(s){ try { s.forEach(function(q){ var e=document.querySelector(q); if(e){ var p=e.style.outline; e.style.outline='2px solid #22d3ee'; setTimeout(function(){ e.style.outline=p||''; }, 1400); } }); } catch(err){} })($jsonArr);",
+                    null
+                )
+            }
+        }
+        val previewNames = if (slotLabels.isNotEmpty()) " [${slotLabels.joinToString(", ")}]" else ""
+        val msg = "Ad scan complete on ${currentUrl.ifBlank { "page" }}: $visible ad section(s) found ($mockCount sandbox/staging, $clickable clickable)$previewNames"
+        onLog(msg)
+        return StepOutcome.Success(msg)
+    }
+
+    suspend fun testAdSlot(
+        selectorType: SelectorType,
+        selectorValue: String,
+        timeoutSeconds: Int
+    ): StepOutcome {
+        val wv = activeWebView ?: return StepOutcome.Failure("No open WebView session", isRetryable = false)
+        val isStaging = currentUrl == SecurityGuards.SAFE_SANDBOX_ASSET_URL ||
+            currentUrl.contains("127.0.0.1") ||
+            currentUrl.contains("localhost") ||
+            currentUrl.contains("/ad-testing/sandbox") ||
+            currentUrl.contains("/staging-ads") ||
+            SecurityGuards.isAllowedStagingOrigin(currentUrl, getStagingOrigin())
+
+        val trimmedSel = selectorValue.trim()
+        val batchAllMode = trimmedSel.isBlank() || trimmedSel.equals("ALL", ignoreCase = true)
+
+        if (batchAllMode) {
+            for (pct in listOf(0.45f, 0.88f, 0.0f)) {
+                withContext(Dispatchers.Main) {
+                    wv.evaluateJavascript(
+                        "window.scrollTo(0, Math.round(Math.max(0, document.documentElement.scrollHeight - window.innerHeight) * $pct));",
+                        null
+                    )
+                }
+                delay(180L)
+            }
+            val raw = withTimeoutOrNull(timeoutSeconds.coerceIn(2, 60) * 1000L) {
+                evalJs(wv, AdSectionDetectorJs.DETECT_ALL_ADS_JS)
+            } ?: "[]"
+            val arr = runCatching { JSONArray(raw) }.getOrNull() ?: JSONArray()
+
+            if (arr.length() == 0) {
+                if (isStaging) {
+                    val fallback = WebViewClickExecutor.performReliableClick(
+                        webView = wv,
+                        rawSelector = "#inspect-1",
+                        allowAdElements = true,
+                        isStagingFixture = true
+                    )
+                    if (fallback.clicked) {
+                        val msg = "Staging fixture click verified (#inspect-1)"
+                        onLog(msg)
+                        return StepOutcome.Success(msg)
+                    }
+                }
+                return StepOutcome.Failure("No visible ad sections found on page to test", isRetryable = true)
+            }
+
+            var clickedCount = 0
+            var verifiedSafeCount = 0
+            var failedCount = 0
+            val stagingOrigin = getStagingOrigin()
+            for (i in 0 until arr.length()) {
+                val obj = arr.optJSONObject(i) ?: continue
+                val slotId = obj.optString("slotId", "ad-slot-${i + 1}")
+                val clickSel = obj.optString("clickableSelector", "").ifBlank {
+                    obj.optString("containerSelector", "")
+                }
+                val destUrl = obj.optString("destinationUrl", "").trim()
+                val slotIsMock = obj.optBoolean("isMock", false)
+                val isThirdParty = destUrl.isNotBlank() &&
+                    SecurityGuards.isBlockedAdRequest(destUrl, stagingOrigin)
+
+                if ((isStaging || slotIsMock) && !isThirdParty && clickSel.isNotBlank()) {
+                    val outcome = WebViewClickExecutor.performReliableClick(
+                        webView = wv,
+                        rawSelector = clickSel,
+                        allowAdElements = true,
+                        isStagingFixture = true
+                    )
+                    if (outcome.clicked) {
+                        clickedCount++
+                        onLog("Ad [$slotId] clicked (${outcome.detail})")
+                    } else {
+                        failedCount++
+                        onLog("Ad [$slotId] click failed: ${outcome.detail}")
+                    }
+                    delay(260L)
+                } else {
+                    verifiedSafeCount++
+                    onLog("Ad [$slotId] verified safely (visible DOM & bounds; live ad click blocked by IVT policy)")
+                }
+            }
+
+            val summary = buildString {
+                append("Batch ad test across ${arr.length()} detected section(s): ")
+                append("$clickedCount clicked")
+                if (verifiedSafeCount > 0) append(", $verifiedSafeCount verified safely (live IVT guard)")
+                if (failedCount > 0) append(", $failedCount failed")
+            }
+            onLog(summary)
+            return if (clickedCount > 0 || verifiedSafeCount > 0) {
+                StepOutcome.Success(summary)
+            } else {
+                StepOutcome.Failure(summary, isRetryable = true)
+            }
+        }
+
+        if (isStaging) {
+            val outcome = WebViewClickExecutor.performReliableClick(
+                webView = wv,
+                rawSelector = trimmedSel,
+                allowAdElements = true,
+                isStagingFixture = true
+            )
+            if (outcome.clicked) {
+                delay(300L)
+                val msg = "Sandbox/staging ad click verified (${outcome.detail})"
+                onLog(msg)
+                return StepOutcome.Success(msg)
+            }
+            return StepOutcome.Failure("Staging ad slot click failed: ${outcome.detail}", isRetryable = true)
+        }
+
+        // Non-destructive verification ONLY for external live pages (never generate artificial live-ad clicks/IVT)
+        val waitOutcome = waitForElement(selectorType, trimmedSel, timeoutSeconds.coerceIn(2, 30))
+        return when (waitOutcome) {
+            is StepOutcome.Success -> {
+                val msg = "Live ad slot verified safely (bounds & DOM visible; artificial live click blocked by IVT policy)"
+                onLog(msg)
+                StepOutcome.Success(msg)
+            }
+            is StepOutcome.Failure -> {
+                StepOutcome.Failure("Ad placement check failed: ${waitOutcome.error}", isRetryable = true)
+            }
+        }
     }
 
     suspend fun captureScreenshot(label: String): String? = withContext(Dispatchers.Main) {

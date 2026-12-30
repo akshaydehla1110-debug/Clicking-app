@@ -113,6 +113,7 @@ class VpnManager(
     private var failoverJob: Job? = null
     private val failoverMutex = Mutex()
     @Volatile private var lastWebViewFailoverAtMs: Long = 0L
+    @Volatile private var webViewAutoRetryCount: Int = 0
     private var initialized = false
     private var savedProxiesProvider: () -> List<ProxyEntry> = { emptyList() }
 
@@ -928,8 +929,9 @@ class VpnManager(
 
             targetServer = winner.first
             verifiedTurboIp = winner.second
+            webViewAutoRetryCount = 0
             // Route OkHttp + Android WebView (ProxyController) through the verified non-India relay
-            VpnTunnelRouter.applyTunnelRouting(targetServer)
+            VpnTunnelRouter.applyTunnelRouting(targetServer, resetStickyDirect = true)
         } else {
             if (targetServer == null && requestedCountry != null) {
                 targetServer = repository.selectBestServer(
@@ -1113,6 +1115,7 @@ class VpnManager(
                 statusMessage = "Disconnecting VPN tunnel..."
             )
         }
+        webViewAutoRetryCount = 0
         VpnTunnelRouter.clearTunnelRouting()
         platformAdapter.stopVpnService()
         delay(200L)
@@ -1239,23 +1242,37 @@ class VpnManager(
         if (VpnTunnelRouter.activeProxyRule == null && !snap.isConnected) return
         if (!VpnTunnelRouter.isProxyOrTunnelError(errorDescription)) return
 
+        // Always keep WebView Direct immediately so sites and automation never freeze
+        val shouldLockDirect = webViewAutoRetryCount >= 1
+        webViewAutoRetryCount++
+        VpnTunnelRouter.suspendWebViewProxyFallback(lockForSession = shouldLockDirect)
+
         val now = System.currentTimeMillis()
-        if (now - lastWebViewFailoverAtMs < 6000L) return
+        if (now - lastWebViewFailoverAtMs < 2500L) return
         lastWebViewFailoverAtMs = now
 
-        // Clear broken WebView proxy immediately so sites load and retries succeed cleanly
-        VpnTunnelRouter.suspendWebViewProxyFallback()
         _state.update {
             it.copy(
                 lastError = null,
-                statusMessage = "Relay timed out (${activeRelay?.countryCode ?: "VPN"}) — switched WebView to healthy failover so browsing & automation keep running."
+                statusMessage = "Relay stalled (${activeRelay?.countryCode ?: "VPN"}) — switched Browser & Agent to fast direct connection."
             )
         }
         onAppLog(
             LogSeverity.WARNING,
             "VPN_FAILOVER",
-            "WebView proxy error ($errorDescription) on ${activeRelay?.hostname ?: "relay"}; enabled Direct WebView fallback & probing replacement."
+            "WebView proxy error ($errorDescription) on ${activeRelay?.hostname ?: "relay"}; cleared proxy override immediately."
         )
+
+        if (shouldLockDirect) {
+            eventLogger.logEvent(
+                eventType = "FAILOVER",
+                status = "DIRECT_LOCKED",
+                serverName = activeRelay?.hostname.orEmpty(),
+                countryCode = snap.selectedCountryCode.orEmpty(),
+                details = "Kept Browser & Automation on fast direct fallback after repeated relay stall ($errorDescription)."
+            )
+            return
+        }
 
         failoverJob?.cancel()
         failoverJob = scope.launch {
@@ -1264,7 +1281,7 @@ class VpnManager(
                     repository.markServerAvailability(activeRelay, available = false)
                 }
                 val latest = _state.value
-                if (!latest.isConnected) return@withLock
+                if (!latest.isConnected || VpnTunnelRouter.stickyDirectWebViewForSession) return@withLock
 
                 val targetCc = latest.selectedCountryCode
                     ?.let { VpnCountryCatalog.normalizeCountryCode(it) }
@@ -1282,9 +1299,9 @@ class VpnManager(
                     excludeIndia = latest.policy.excludeIndia,
                     preferredCountryCode = targetCc
                 )
-                if (replacement != null && _state.value.isConnected) {
+                if (replacement != null && _state.value.isConnected && !VpnTunnelRouter.stickyDirectWebViewForSession) {
                     val (newSrv, newIp) = replacement
-                    VpnTunnelRouter.applyTunnelRouting(newSrv)
+                    VpnTunnelRouter.applyTunnelRouting(newSrv, resetStickyDirect = false)
                     _state.update { cur ->
                         cur.copy(
                             selectedServerId = newSrv.id,
@@ -1304,6 +1321,7 @@ class VpnManager(
                     )
                     onAppLog(LogSeverity.INFO, "VPN_FAILOVER", "Switched to verified relay ${newSrv.hostname} (${newIp.ipAddress}).")
                 } else {
+                    VpnTunnelRouter.suspendWebViewProxyFallback(lockForSession = true)
                     _state.update { cur ->
                         cur.copy(
                             statusMessage = "VPN active (Direct Browsing Fallback) · sites & automation stay online."

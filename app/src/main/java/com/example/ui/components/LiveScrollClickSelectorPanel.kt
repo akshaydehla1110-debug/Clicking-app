@@ -78,6 +78,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
+import com.example.data.AdSectionDetectorJs
 import com.example.data.SecurityGuards
 import com.example.data.WebViewClickExecutor
 import com.example.model.AutomationActionType
@@ -94,8 +95,12 @@ import com.example.ui.theme.RoseError
 import com.example.ui.theme.RoseOnContainer
 import com.example.ui.theme.VioletInfo
 import com.example.vpn.VpnTunnelRouter
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.ByteArrayInputStream
@@ -226,6 +231,98 @@ fun InlineLiveScrollClickSelector(
         }
     }
 
+    suspend fun scanAndClickAllAdSections() {
+        if (!webLoaded) return
+        previewTestFeedback = "Scanning full page for all ad sections..."
+        for (pct in listOf(0.45f, 0.88f, 0.0f)) {
+            withContext(Dispatchers.Main) {
+                webView.evaluateJavascript(
+                    "window.scrollTo(0, Math.round(Math.max(0, document.documentElement.scrollHeight - window.innerHeight) * $pct));",
+                    null
+                )
+            }
+            delay(180L)
+        }
+        val jsDeferred = CompletableDeferred<String>()
+        withContext(Dispatchers.Main) {
+            webView.evaluateJavascript(AdSectionDetectorJs.DETECT_ALL_ADS_JS) { raw ->
+                val unquoted = if (raw != null && raw.length >= 2 && raw.startsWith("\"") && raw.endsWith("\"")) {
+                    runCatching { JSONObject("{\"v\":$raw}").getString("v") }.getOrElse { raw.trim('"') }
+                } else {
+                    raw ?: "[]"
+                }
+                jsDeferred.complete(unquoted)
+            }
+        }
+        val rawArr = withTimeoutOrNull(4500L) { jsDeferred.await() } ?: "[]"
+        val arr = runCatching { JSONArray(rawArr) }.getOrNull() ?: JSONArray()
+        if (arr.length() == 0) {
+            previewTestFeedback = "No ad sections detected on page — try 'Pin X/Y' or open a page with ad containers."
+            return
+        }
+
+        val adTargets = buildList {
+            for (i in 0 until arr.length()) {
+                val obj = arr.optJSONObject(i) ?: continue
+                val sel = obj.optString("clickableSelector", "").ifBlank { obj.optString("containerSelector", "") }
+                val label = obj.optString("title", "").ifBlank { obj.optString("slotId", "Ad #${i + 1}") }
+                if (sel.isNotBlank()) {
+                    add(DiscoveredClickTarget(label = label, kind = "AD", selector = sel, xyFallback = ""))
+                }
+            }
+        }
+        discoveredTargets = (adTargets + discoveredTargets.filter { it.kind != "AD" }).take(28)
+        onClickSelectorChange("ALL")
+
+        val isStaging = urlInput.trim().equals("local://safe_qa_page.html", ignoreCase = true) ||
+            urlInput.contains("127.0.0.1") ||
+            urlInput.contains("localhost") ||
+            urlInput.contains("/ad-testing/sandbox") ||
+            SecurityGuards.isAllowedStagingOrigin(urlInput, currentStagingOrigin)
+
+        var clickedCount = 0
+        var guardedCount = 0
+        for (i in 0 until arr.length()) {
+            val obj = arr.optJSONObject(i) ?: continue
+            val sel = obj.optString("clickableSelector", "").ifBlank { obj.optString("containerSelector", "") }
+            val containerSel = obj.optString("containerSelector", sel)
+            val destUrl = obj.optString("destinationUrl", "").trim()
+            val slotIsMock = obj.optBoolean("isMock", false)
+            val isThirdParty = destUrl.isNotBlank() &&
+                SecurityGuards.isBlockedAdRequest(destUrl, currentStagingOrigin)
+
+            // Highlight every detected ad box in amber/cyan
+            if (containerSel.isNotBlank()) {
+                val esc = JSONObject.quote(containerSel)
+                withContext(Dispatchers.Main) {
+                    webView.evaluateJavascript(
+                        "(function(){try{var e=document.querySelector($esc);if(e){e.style.outline='2px solid #f59e0b';}}catch(err){}})();",
+                        null
+                    )
+                }
+            }
+
+            if ((isStaging || slotIsMock) && !isThirdParty && sel.isNotBlank()) {
+                val outcome = WebViewClickExecutor.performReliableClick(
+                    webView = webView,
+                    rawSelector = sel,
+                    allowAdElements = !currentBlockAds || isStaging || slotIsMock,
+                    isStagingFixture = true
+                )
+                if (outcome.clicked) clickedCount++
+                delay(240L)
+            } else {
+                guardedCount++
+            }
+        }
+
+        previewTestFeedback = buildString {
+            append("Detected ${arr.length()} ad section(s): ")
+            append("$clickedCount clicked")
+            if (guardedCount > 0) append(", $guardedCount live ad(s) verified safely (IVT guard)")
+        }
+    }
+
     LaunchedEffect(webView, blockThirdPartyAds, webLoaded) {
         webView.settings.javaScriptCanOpenWindowsAutomatically = !blockThirdPartyAds
         webView.settings.mixedContentMode = if (blockThirdPartyAds) {
@@ -247,18 +344,20 @@ fun InlineLiveScrollClickSelector(
         }
     }
 
-    // Load-stall watchdog: if Chromium hangs on a slow free relay for >7.5s, fall back to Direct and reload cleanly
+    // Load-stall watchdog: if Chromium hangs on a slow free relay for >4.5s, fall back to Direct and reload cleanly
     LaunchedEffect(isWebLoading, urlInput) {
         if (isWebLoading && VpnTunnelRouter.activeProxyRule != null) {
-            delay(7500L)
+            delay(4500L)
             if (isWebLoading && VpnTunnelRouter.activeProxyRule != null) {
                 isWebLoading = false
                 webLoadError = "Relay stalled — switched WebView to Direct & retrying"
-                currentOnWebViewError("ERR_TIMED_OUT: Relay stalled", urlInput)
-                val resolved = resolveSelectorUrl(urlInput)
-                if (resolved != null) {
-                    webView.stopLoading()
-                    webView.loadUrl(resolved)
+                VpnTunnelRouter.suspendWebViewProxyFallback(lockForSession = true) {
+                    currentOnWebViewError("ERR_TIMED_OUT: Relay stalled", urlInput)
+                    val resolved = resolveSelectorUrl(urlInput)
+                    if (resolved != null) {
+                        webView.stopLoading()
+                        webView.loadUrl(resolved)
+                    }
                 }
             }
         }
@@ -379,9 +478,10 @@ fun InlineLiveScrollClickSelector(
             override fun onReceivedError(view: WebView?, request: WebResourceRequest?, error: WebResourceError?) {
                 if (request?.isForMainFrame == true) {
                     isWebLoading = false
-                    val desc = error?.description?.toString() ?: "Page load error"
+                    val code = error?.errorCode ?: -1
+                    val desc = error?.description?.toString()?.takeIf { it.isNotBlank() } ?: "Page load error"
                     webLoadError = desc
-                    currentOnWebViewError(desc, request.url?.toString().orEmpty())
+                    currentOnWebViewError("net::$code ($desc)", request.url?.toString().orEmpty())
                 }
             }
 
@@ -563,6 +663,29 @@ fun InlineLiveScrollClickSelector(
                     Icon(Icons.Rounded.Radar, contentDescription = "Scan clickable buttons", modifier = Modifier.size(16.dp))
                     Spacer(modifier = Modifier.width(4.dp))
                     Text("Scan Buttons")
+                }
+                FilledTonalButton(
+                    onClick = {
+                        if (!webLoaded) {
+                            val resolved = resolveSelectorUrl(urlInput)
+                            if (resolved != null) {
+                                webLoaded = true
+                                isWebLoading = true
+                                webView.loadUrl(resolved)
+                            }
+                            previewTestFeedback = "Loading page — tap 'Scan & Click Ads' once rendered."
+                        } else {
+                            scope.launch { scanAndClickAllAdSections() }
+                        }
+                    },
+                    modifier = Modifier
+                        .height(48.dp)
+                        .testTag("${tagPrefix}_scan_click_ads"),
+                    shape = RoundedCornerShape(12.dp)
+                ) {
+                    Icon(Icons.Rounded.AdsClick, contentDescription = "Detect and click all ad sections", modifier = Modifier.size(16.dp))
+                    Spacer(modifier = Modifier.width(4.dp))
+                    Text("Scan & Click Ads")
                 }
             }
 
@@ -864,6 +987,10 @@ fun InlineLiveScrollClickSelector(
                             return@FilledTonalButton
                         }
                         scope.launch {
+                            if (targetSel.equals("ALL", ignoreCase = true)) {
+                                scanAndClickAllAdSections()
+                                return@launch
+                            }
                             val isStaging = urlInput.trim().equals("local://safe_qa_page.html", ignoreCase = true) ||
                                 SecurityGuards.isAllowedStagingOrigin(urlInput, stagingOrigin)
                             val outcome = WebViewClickExecutor.performReliableClick(
@@ -896,6 +1023,7 @@ fun InlineLiveScrollClickSelector(
                 horizontalArrangement = Arrangement.spacedBy(6.dp)
             ) {
                 listOf(
+                    "All Ads" to "ALL",
                     "First Link" to "a",
                     "Any Button" to "button",
                     "Center Pin" to "xy:50,50",

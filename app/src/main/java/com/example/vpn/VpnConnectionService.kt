@@ -125,18 +125,17 @@ class VpnConnectionService : VpnService() {
                     .setSession(sessionName)
                     .setMtu(mtu.coerceIn(1280, 1500))
                     .addAddress(addrIp, prefixLen)
-                    // Route the virtual VPN subnet so OS TRANSPORT_VPN activates cleanly
-                    // without blackholing app/WebView HTTPS traffic when no kernel WG peer is loaded.
+                    // Keep only the virtual tunnel subnet routed and enable allowBypass + underlying networks
+                    // so system browsers (Chrome) and WebViews never lose DNS/internet when no kernel WG peer is loaded.
                     .addRoute("10.64.0.0", 16)
+                    .allowBypass()
+                    .setBlocking(false)
 
-                dnsCsv.split(",")
-                    .map { it.trim() }
-                    .filter { it.isNotBlank() }
-                    .forEach { dns ->
-                        runCatching { builder.addDnsServer(dns) }
-                    }
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                    builder.setMetered(false)
+                }
 
-                // Allow TabPulse QA to inspect real public IP & run WebView QA checks cleanly
+                // Allow TabPulse QA to inspect real public IP & route WebViews cleanly
                 runCatching { builder.addDisallowedApplication(packageName) }
 
                 val pfd = builder.establish()
@@ -152,6 +151,10 @@ class VpnConnectionService : VpnService() {
                     stopForegroundCompat()
                     stopSelf()
                     return@launch
+                }
+
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.LOLLIPOP_MR1) {
+                    runCatching { setUnderlyingNetworks(null) }
                 }
 
                 tunInterface = pfd

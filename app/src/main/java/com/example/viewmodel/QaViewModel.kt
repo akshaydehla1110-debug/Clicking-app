@@ -10,6 +10,9 @@ import com.example.data.AiBrainApiClient
 import com.example.data.AutomationEngine
 import com.example.data.AutomationWebViewBridge
 import com.example.data.AutonomousAgentApiClient
+import com.example.data.CloudDeviceProviderRegistry
+import com.example.data.CloudProviderType
+import com.example.data.DeviceAssignmentSelector
 import com.example.data.LambdaTestApiClient
 import com.example.data.OnDeviceAdTester
 import com.example.data.OnDeviceOnlineAgent
@@ -890,7 +893,8 @@ class QaViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun onWebViewError(description: String) {
-        if (VpnTunnelRouter.activeProxyRule != null && VpnTunnelRouter.isProxyOrTunnelError(description)) {
+        val proxyOrVpnActive = VpnTunnelRouter.activeProxyRule != null || _uiState.value.vpnState.isConnected
+        if (proxyOrVpnActive && VpnTunnelRouter.isProxyOrTunnelError(description)) {
             handleWebViewProxyError(description, _uiState.value.activeTab?.url.orEmpty())
             return
         }
@@ -904,7 +908,8 @@ class QaViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun onAgentWebViewNetworkError(description: String, failedUrl: String = "") {
-        if (VpnTunnelRouter.activeProxyRule != null && VpnTunnelRouter.isProxyOrTunnelError(description)) {
+        val proxyOrVpnActive = VpnTunnelRouter.activeProxyRule != null || _uiState.value.vpnState.isConnected
+        if (proxyOrVpnActive && VpnTunnelRouter.isProxyOrTunnelError(description)) {
             handleWebViewProxyError(description, failedUrl)
         } else if (description.isNotBlank()) {
             appendLog(LogSeverity.WARNING, "AGENT_WEB", "$description ${if (failedUrl.isNotBlank()) "($failedUrl)" else ""}".trim())
@@ -913,16 +918,17 @@ class QaViewModel(application: Application) : AndroidViewModel(application) {
 
     fun handleWebViewProxyError(description: String, failedUrl: String = "") {
         vpnManager.reportWebViewProxyError(description, failedUrl)
-        if (!VpnTunnelRouter.isWebViewFallbackDirect) {
-            VpnTunnelRouter.suspendWebViewProxyFallback()
-        }
         val badProxyId = _uiState.value.selectedProxyId
-        _uiState.update { state ->
-            state.copy(
-                webViewReloadToken = state.webViewReloadToken + 1,
-                agentInspectToken = state.agentInspectToken + 1,
-                statusBannerMessage = "VPN active · Switched to direct recovery after proxy stall ($description)."
-            )
+        VpnTunnelRouter.suspendWebViewProxyFallback(lockForSession = true) {
+            viewModelScope.launch {
+                _uiState.update { state ->
+                    state.copy(
+                        webViewReloadToken = state.webViewReloadToken + 1,
+                        agentInspectToken = state.agentInspectToken + 1,
+                        statusBannerMessage = "VPN active · Switched Browser to fast direct recovery after proxy error ($description)."
+                    )
+                }
+            }
         }
         if (_uiState.value.autoFailoverOnError && badProxyId != null) {
             autoPickWorkingProxy(excludeIds = setOf(badProxyId), reason = "PROXY_FAILOVER")
@@ -930,7 +936,7 @@ class QaViewModel(application: Application) : AndroidViewModel(application) {
         appendLog(
             LogSeverity.WARNING,
             "VPN_RECOVER",
-            "Recovered WebView from proxy stall ($description); VPN routing & automation preserved."
+            "Cleared stalled WebView proxy & reloaded ($description); VPN status & automation preserved."
         )
     }
 
@@ -3025,16 +3031,44 @@ class QaViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun startSequentialAutomation() {
-        val profile = _uiState.value.activeAutomationProfile
+        val stateSnap = _uiState.value
+        var profile = stateSnap.activeAutomationProfile
         runWithVpnGate("Studio Engine") {
             multiTabQueueJob?.cancel()
             multiTabQueueJob = null
             viewModelScope.launch {
                 automationWebViewBridge.setInspectorEnabled(false)
+                // Automatic real-device assignment when real cloud inventory is available & profile is unassigned
+                if (profile.assignedDeviceName.isNullOrBlank() && stateSnap.cloudDevices.isNotEmpty()) {
+                    val outcome = DeviceAssignmentSelector.selectNext(
+                        devices = stateSnap.cloudDevices,
+                        assignments = stateSnap.deviceAssignments,
+                        automationIdBeingAssigned = profile.id
+                    )
+                    outcome.selectedDevice?.let { chosen ->
+                        profile = profile.copy(
+                            assignedDeviceName = chosen.deviceName,
+                            assignedManufacturer = chosen.manufacturer,
+                            assignedDeviceOs = chosen.platformVersion,
+                            assignedProvider = chosen.provider,
+                            deviceAssignmentStatus = "ASSIGNED",
+                            updatedAtMs = System.currentTimeMillis()
+                        )
+                        if (stateSnap.isBackendLive && stateSnap.selectedCloudProvider == CloudProviderType.LAMBDATEST) {
+                            LambdaTestApiClient.assignDeviceForAutomation(
+                                baseUrl = stateSnap.ltBackendUrl,
+                                automationId = profile.id,
+                                automationName = profile.name
+                            )
+                        }
+                        appendLog(LogSeverity.CYCLE, "DEVICE_ASSIGN", "Auto-assigned ${chosen.deviceName} (${chosen.manufacturer}) for '${profile.name}'.")
+                    }
+                }
                 _uiState.update {
                     it.copy(
                         isInspectorEnabled = false,
                         isBuilderRecording = false,
+                        activeAutomationProfile = profile,
                         multiTabQueueStatus = it.multiTabQueueStatus.copy(isRunning = false, isPaused = false)
                     )
                 }
@@ -3807,25 +3841,56 @@ class QaViewModel(application: Application) : AndroidViewModel(application) {
 
     private var cloudWorkflowPollJob: Job? = null
 
-    fun syncCloudDeviceInventory(refreshFromProvider: Boolean = true) {
+    fun selectCloudDeviceProvider(providerType: CloudProviderType) {
         val baseUrl = _uiState.value.ltBackendUrl
+        _uiState.update {
+            it.copy(
+                selectedCloudProvider = providerType,
+                deviceAssignmentMessage = "Checking ${providerType.displayName} integration..."
+            )
+        }
+        viewModelScope.launch {
+            val adapter = CloudDeviceProviderRegistry.get(providerType)
+            val health = adapter.checkHealth(baseUrl)
+            _uiState.update {
+                it.copy(
+                    cloudProviderHealth = health,
+                    deviceAssignmentMessage = health.detail
+                )
+            }
+            appendLog(
+                if (health.ready) LogSeverity.INFO else LogSeverity.WARNING,
+                "CLOUD_PROVIDER",
+                "${providerType.displayName}: ${health.statusLabel} · ${health.detail}"
+            )
+            if (providerType == CloudProviderType.LAMBDATEST && health.ready) {
+                syncCloudDeviceInventory(refreshFromProvider = true)
+            }
+        }
+    }
+
+    fun syncCloudDeviceInventory(refreshFromProvider: Boolean = true) {
+        val stateSnap = _uiState.value
+        val baseUrl = stateSnap.ltBackendUrl
+        val provider = stateSnap.selectedCloudProvider
         viewModelScope.launch {
             _uiState.update {
                 it.copy(
                     isSyncingCloudDevices = true,
                     deviceAssignmentMessage = if (refreshFromProvider) {
-                        "Syncing real Android devices from LambdaTest..."
+                        "Syncing real Android devices from ${provider.displayName}..."
                     } else {
                         it.deviceAssignmentMessage
                     }
                 )
             }
-            val invRes = if (refreshFromProvider) {
-                LambdaTestApiClient.refreshDeviceInventory(baseUrl)
+            val adapter = CloudDeviceProviderRegistry.get(provider)
+            val invRes = adapter.listAvailableAndroidDevices(baseUrl, refreshFromProvider)
+            val histRes = if (provider == CloudProviderType.LAMBDATEST) {
+                LambdaTestApiClient.fetchDeviceAssignments(baseUrl)
             } else {
-                LambdaTestApiClient.fetchDeviceInventory(baseUrl)
+                LambdaTestApiClient.ApiResult(false)
             }
-            val histRes = LambdaTestApiClient.fetchDeviceAssignments(baseUrl)
 
             if (invRes.data != null) {
                 automationRepository.replaceCloudDevices(invRes.data)
@@ -3941,10 +4006,11 @@ class QaViewModel(application: Application) : AndroidViewModel(application) {
         val stateSnap = _uiState.value
         val profile = stateSnap.activeAutomationProfile
         val baseUrl = stateSnap.ltBackendUrl
+        val provider = stateSnap.selectedCloudProvider
         viewModelScope.launch {
             automationRepository.saveProfile(profile)
-            _uiState.update { it.copy(deviceAssignmentMessage = "Starting '${profile.name}' on real LambdaTest cloud device...") }
-            val res = LambdaTestApiClient.runCloudAutomationWorkflow(
+            _uiState.update { it.copy(deviceAssignmentMessage = "Starting '${profile.name}' on ${provider.displayName}...") }
+            val res = CloudDeviceProviderRegistry.get(provider).startSession(
                 baseUrl = baseUrl,
                 profile = profile,
                 blockThirdPartyAds = stateSnap.blockThirdPartyAds

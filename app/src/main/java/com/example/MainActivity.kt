@@ -319,6 +319,7 @@ private fun AppScreenContent(
             onDeleteRun = viewModel::deleteAutomationRun,
             onOpenAllLogs = { onNavigate(AppDestination.LOGS) },
             onSyncCloudDevices = { viewModel.syncCloudDeviceInventory(refreshFromProvider = true) },
+            onSelectCloudProvider = viewModel::selectCloudDeviceProvider,
             onAutoAssignCloudDevice = viewModel::autoAssignNextCloudDeviceForActiveProfile,
             onReleaseCloudDevice = viewModel::releaseActiveProfileCloudDevice,
             onStartCloudWorkflow = viewModel::startCloudAutomationOnAssignedDevice,

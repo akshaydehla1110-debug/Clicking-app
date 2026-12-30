@@ -126,10 +126,16 @@ AD_DETECTOR_JS = r"""
     '[data-mock-ad="true"]',
     '[data-staging-test-ad="true"]',
     '[data-ad-slot]',
+    '[data-ad-unit]',
+    '[data-ad-client]',
+    '[data-ad]',
+    '[data-dfp]',
+    '[data-google-query-id]',
     'ins.adsbygoogle',
-    'iframe[id*="ad" i], iframe[src*="ad" i], iframe[name*="ad" i]',
-    'div[id*="ad-" i], div[id^="ad" i], section[id*="ad" i], aside[id*="ad" i]',
-    'div[class*="ad-" i], div[class*="ad_" i], div[class*="sponsored" i], div[class*="banner-ad" i]',
+    'iframe[id*="ad" i], iframe[src*="ad" i], iframe[title*="ad" i], iframe[name*="ad" i]',
+    'div[id*="ad-" i], div[id*="ad_" i], div[id^="ad" i], div[id*="ads" i], section[id*="ad" i], aside[id*="ad" i]',
+    '[class*="ad-slot" i], [class*="ad-banner" i], [class*="ad-box" i], [class*="ad-container" i], [class*="ad-wrapper" i], [class*="ad_" i], [class*="ads-" i], [class*="ads_" i]',
+    '[class*="advertisement" i], [class*="sponsored" i], [class*="promo-banner" i], [class*="mock-ad" i]',
     'a[data-ad-dest], a[rel*="sponsored" i], [aria-label*="advertisement" i], [aria-label*="sponsored" i]'
   ];
   for (const sel of selectors) {
@@ -138,14 +144,48 @@ AD_DETECTOR_JS = r"""
     } catch (_) {}
   }
 
-  // Filter out nested duplicates where an outer candidate already wraps a tiny inner child unless the child itself is an explicit mock ad
-  const list = Array.from(candidates).filter(el => {
+  // Visual text badge sweep ("Sponsored", "Advertisement", "Promoted", "Ad")
+  try {
+    const badgeNodes = document.querySelectorAll('span, div, p, small, label');
+    for (let b = 0; b < badgeNodes.length && b < 400; b++) {
+      const node = badgeNodes[b];
+      if (node.children.length > 2) continue;
+      const txt = (node.innerText || '').trim().toLowerCase();
+      if (txt === 'sponsored' || txt === 'advertisement' || txt === 'promoted' || txt === 'ad') {
+        const card = node.closest('[data-mock-ad], [data-ad-slot], article, section, aside, div');
+        if (card) {
+          const cr = card.getBoundingClientRect();
+          if (cr.width >= 60 && cr.width <= 1300 && cr.height >= 40 && cr.height <= 900) {
+            candidates.add(card);
+          }
+        }
+      }
+    }
+  } catch (_) {}
+
+  const visibleList = Array.from(candidates).filter(el => {
+    const tag = (el.tagName || '').toLowerCase();
+    if (tag === 'html' || tag === 'body' || tag === 'head') return false;
     const style = window.getComputedStyle(el);
     if (style.display === 'none' || style.visibility === 'hidden' || parseFloat(style.opacity || '1') === 0) {
       return false;
     }
     const r = el.getBoundingClientRect();
-    return r.width >= 20 && r.height >= 16;
+    return r.width >= 24 && r.height >= 18;
+  });
+
+  // Deduplicate outer wrappers when tighter child ad slots exist
+  const list = visibleList.filter(el => {
+    const isExplicit = el.getAttribute('data-mock-ad') === 'true' ||
+      el.getAttribute('data-staging-test-ad') === 'true' ||
+      el.hasAttribute('data-ad-slot');
+    if (isExplicit) {
+      const parentMock = el.parentElement
+        ? el.parentElement.closest('[data-mock-ad="true"], [data-staging-test-ad="true"], [data-ad-slot]')
+        : null;
+      return !parentMock;
+    }
+    return !visibleList.some(other => other !== el && el.contains(other));
   });
 
   const makeSelector = (el) => {
@@ -163,7 +203,7 @@ AD_DETECTOR_JS = r"""
 
   const results = [];
   const seenRects = [];
-  for (let i = 0; i < list.length && results.length < 24; i++) {
+  for (let i = 0; i < list.length && results.length < 30; i++) {
     const el = list[i];
     const r = el.getBoundingClientRect();
     const key = `${Math.round(r.left)}:${Math.round(r.top)}:${Math.round(r.width)}:${Math.round(r.height)}`;
@@ -624,9 +664,15 @@ class AdTestingService:
             page = await context.new_page()
             try:
                 resp = await page.goto(clean_url, wait_until="domcontentloaded", timeout=25_000)
-                await page.wait_for_timeout(1200)
+                await page.wait_for_timeout(800)
                 if resp and resp.status >= 500:
                     raise RuntimeError(f"Target URL returned HTTP {resp.status}")
+                # Sweep scroll stops so lazy-loaded ad slots below the fold mount before scanning
+                for pct in (0.45, 0.88, 0.0):
+                    await page.evaluate(
+                        f"window.scrollTo(0, Math.round(Math.max(0, document.documentElement.scrollHeight - window.innerHeight) * {pct}))"
+                    )
+                    await page.wait_for_timeout(240)
                 page_title = await page.title()
                 await page.screenshot(path=str(full_shot_path), full_page=False)
                 raw_ads = await page.evaluate(AD_DETECTOR_JS)

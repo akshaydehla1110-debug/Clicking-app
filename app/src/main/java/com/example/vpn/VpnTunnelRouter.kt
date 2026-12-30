@@ -33,6 +33,10 @@ object VpnTunnelRouter {
     var isWebViewFallbackDirect: Boolean = false
         private set
 
+    @Volatile
+    var stickyDirectWebViewForSession: Boolean = false
+        private set
+
     fun toJavaProxy(server: VpnServer): Proxy? {
         val host = server.ipv4.trim().ifBlank { server.hostname.trim() }
         val port = server.port
@@ -56,27 +60,50 @@ object VpnTunnelRouter {
     }
 
     private fun runOnMainSafely(block: () -> Unit) {
-        runCatching {
-            val mainLooper = Looper.getMainLooper() ?: return
+        val dispatched = runCatching {
+            val mainLooper = Looper.getMainLooper() ?: return@runCatching false
             if (Looper.myLooper() == mainLooper) {
                 block()
             } else {
                 Handler(mainLooper).post { runCatching(block) }
             }
+            true
+        }.getOrDefault(false)
+        if (!dispatched) {
+            runCatching(block)
         }
     }
 
-    fun applyTunnelRouting(server: VpnServer) {
+    fun applyTunnelRouting(
+        server: VpnServer,
+        resetStickyDirect: Boolean = true,
+        onApplied: (() -> Unit)? = null
+    ) {
+        if (resetStickyDirect) {
+            stickyDirectWebViewForSession = false
+        }
         val jProxy = toJavaProxy(server)
         val rule = toWebViewProxyRule(server)
         activeServer = server
+
+        if (!resetStickyDirect && stickyDirectWebViewForSession) {
+            activeJavaProxy = jProxy
+            activeProxyRule = null
+            isWebViewFallbackDirect = true
+            onApplied?.invoke()
+            return
+        }
+
         activeJavaProxy = jProxy
         activeProxyRule = rule
         isWebViewFallbackDirect = false
 
         if (rule != null) {
             runOnMainSafely {
-                if (WebViewFeature.isFeatureSupported(WebViewFeature.PROXY_OVERRIDE)) {
+                val supported = runCatching {
+                    WebViewFeature.isFeatureSupported(WebViewFeature.PROXY_OVERRIDE)
+                }.getOrDefault(false)
+                if (supported) {
                     val config = ProxyConfig.Builder()
                         .addProxyRule(rule)
                         // Allow Chromium WebView to fall back to DIRECT if a free public relay stalls on a subresource
@@ -86,35 +113,66 @@ object VpnTunnelRouter {
                         .addBypassRule("10.0.2.2")
                         .addBypassRule("<local>")
                         .build()
-                    ProxyController.getInstance().setProxyOverride(config, Runnable::run) {}
+                    ProxyController.getInstance().setProxyOverride(
+                        config,
+                        { cmd -> runOnMainSafely { cmd.run() } },
+                        { onApplied?.invoke() }
+                    )
+                } else {
+                    onApplied?.invoke()
                 }
             }
+        } else {
+            onApplied?.invoke()
         }
     }
 
     /**
-     * Clears Chromium WebView's process-wide proxy override immediately so pages and automation
-     * continue loading reliably without hanging when a free relay drops HTTPS CONNECT tunnels.
+     * Clears Chromium WebView's process-wide proxy override and invokes [onCleared] ONLY AFTER
+     * Chromium confirms the proxy override is removed, preventing reload race conditions.
      */
-    fun suspendWebViewProxyFallback() {
+    fun suspendWebViewProxyFallback(
+        lockForSession: Boolean = true,
+        onCleared: (() -> Unit)? = null
+    ) {
         activeProxyRule = null
         activeJavaProxy = null
         isWebViewFallbackDirect = true
+        if (lockForSession) {
+            stickyDirectWebViewForSession = true
+        }
         runOnMainSafely {
-            if (WebViewFeature.isFeatureSupported(WebViewFeature.PROXY_OVERRIDE)) {
-                ProxyController.getInstance().clearProxyOverride(Runnable::run) {}
+            val supported = runCatching {
+                WebViewFeature.isFeatureSupported(WebViewFeature.PROXY_OVERRIDE)
+            }.getOrDefault(false)
+            if (supported) {
+                ProxyController.getInstance().clearProxyOverride(
+                    { cmd -> runOnMainSafely { cmd.run() } },
+                    { onCleared?.invoke() }
+                )
+            } else {
+                onCleared?.invoke()
             }
         }
     }
 
-    fun clearTunnelRouting() {
+    fun clearTunnelRouting(onCleared: (() -> Unit)? = null) {
         activeServer = null
         activeJavaProxy = null
         activeProxyRule = null
         isWebViewFallbackDirect = false
+        stickyDirectWebViewForSession = false
         runOnMainSafely {
-            if (WebViewFeature.isFeatureSupported(WebViewFeature.PROXY_OVERRIDE)) {
-                ProxyController.getInstance().clearProxyOverride(Runnable::run) {}
+            val supported = runCatching {
+                WebViewFeature.isFeatureSupported(WebViewFeature.PROXY_OVERRIDE)
+            }.getOrDefault(false)
+            if (supported) {
+                ProxyController.getInstance().clearProxyOverride(
+                    { cmd -> runOnMainSafely { cmd.run() } },
+                    { onCleared?.invoke() }
+                )
+            } else {
+                onCleared?.invoke()
             }
         }
     }
@@ -124,28 +182,34 @@ object VpnTunnelRouter {
         activeJavaProxy = null
         activeProxyRule = null
         isWebViewFallbackDirect = false
+        stickyDirectWebViewForSession = false
     }
 
     fun isProxyHttpFailure(statusCode: Int, hasActiveProxy: Boolean): Boolean =
-        hasActiveProxy && statusCode in setOf(407, 502, 503, 504)
+        hasActiveProxy && statusCode in setOf(407, 500, 502, 503, 504)
 
     fun isProxyOrTunnelError(errorDescription: String?): Boolean {
         val lower = errorDescription?.lowercase().orEmpty()
         if (lower.isBlank()) return false
-        return lower.contains("err_proxy") ||
-            lower.contains("err_tunnel") ||
-            lower.contains("err_connection") ||
-            lower.contains("err_empty_response") ||
-            lower.contains("err_timed_out") ||
-            lower.contains("err_name_not_resolved") ||
-            lower.contains("err_ssl") ||
-            lower.contains("err_socket") ||
-            lower.contains("err_failed") ||
+        return lower.contains("err_") ||
+            lower.contains("net::") ||
+            lower.contains("ssl") ||
+            lower.contains("handshake") ||
+            lower.contains("socket") ||
+            lower.contains("reset") ||
+            lower.contains("closed") ||
+            lower.contains("refused") ||
+            lower.contains("unreachable") ||
+            lower.contains("aborted") ||
+            lower.contains("dns") ||
+            lower.contains("host") ||
             lower.contains("http 407") ||
             lower.contains("http 502") ||
             lower.contains("http 503") ||
             lower.contains("http 504") ||
             lower.contains("timed out") ||
+            lower.contains("timeout") ||
+            lower.contains("load failed") ||
             lower.contains("proxy") ||
             lower.contains("tunnel")
     }

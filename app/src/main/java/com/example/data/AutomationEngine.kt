@@ -252,7 +252,10 @@ class AutomationEngine(
                                 errorMessage = sessionError,
                                 screenshotPath = sessionScreenshot,
                                 startedAtMs = sessionStartMs,
-                                finishedAtMs = finishedMs
+                                finishedAtMs = finishedMs,
+                                deviceModel = profile.assignedDeviceName,
+                                manufacturer = profile.assignedManufacturer,
+                                provider = profile.assignedProvider
                             )
                         )
 
@@ -482,7 +485,10 @@ class AutomationEngine(
                     errorMessage = sessionError,
                     screenshotPath = sessionScreenshot,
                     startedAtMs = sessionStartMs,
-                    finishedAtMs = finishedMs
+                    finishedAtMs = finishedMs,
+                    deviceModel = profile.assignedDeviceName,
+                    manufacturer = profile.assignedManufacturer,
+                    provider = profile.assignedProvider
                 )
             )
 
@@ -666,6 +672,31 @@ class AutomationEngine(
                     StepOutcome.Success("Saved screenshot: ${path.substringAfterLast('/')}")
                 } else {
                     StepOutcome.Failure("Screenshot failed (no active WebView)", isRetryable = false)
+                }
+            }
+
+            AutomationActionType.SCAN_ADS -> executeWithRetry(retries) {
+                checkSessionTimeout(sessionStartMs, maxDurationSec)
+                webViewBridge.scanPageAds(step.timeoutSeconds)
+            }
+
+            AutomationActionType.TEST_AD_SLOT -> {
+                if (step.confirmClick) {
+                    val deferred = CompletableDeferred<Boolean>()
+                    clickConfirmDeferred = deferred
+                    _pendingClickConfirmation.value = PendingClickConfirmation(
+                        stepIndex = stepNumber,
+                        selectorLabel = "${step.selectorType.label}: ${step.selectorValue.ifBlank { "Auto Ad Slot" }}",
+                        targetUrl = _status.value.currentUrl
+                    )
+                    val approved = deferred.await()
+                    if (!approved) {
+                        return StepOutcome.Failure("Ad test cancelled by user confirmation", isRetryable = false)
+                    }
+                }
+                executeWithRetry(retries) {
+                    checkSessionTimeout(sessionStartMs, maxDurationSec)
+                    webViewBridge.testAdSlot(step.selectorType, step.selectorValue, step.timeoutSeconds)
                 }
             }
         }

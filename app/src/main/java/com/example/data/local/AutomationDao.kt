@@ -15,6 +15,9 @@ interface AutomationDao {
     @Query("SELECT COUNT(*) FROM automation_profiles")
     suspend fun profileCount(): Int
 
+    @Query("SELECT id FROM automation_profiles")
+    suspend fun getAllProfileIds(): List<String>
+
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     suspend fun upsertProfile(profile: AutomationProfileEntity)
 
